@@ -1,0 +1,1102 @@
+<script setup lang="ts">
+import { ref, reactive, computed, watch, onMounted, onUnmounted } from 'vue'
+
+type AvailableNode = { id: number; name: string; backends: number; frontendIp?: string; backendIps?: string[]; level?: number }
+type CanvasNode = { id: number; name: string; backends: number; x: number; y: number; frontendIp?: string; backendIps?: string[]; sourceAvailableNodeId?: number }
+type Port = { nodeId: number | 'target'; kind: 'frontend' | 'backend' | 'target'; backendIndex?: number }
+type Connection = { from: Port; to: Port }
+
+// 可用节点列表，通过右侧表单新增
+const availableNodes = ref<AvailableNode[]>([])
+
+// 弹出窗口状态
+const showModal = ref(false)
+const modalNodeName = ref('')
+const modalNodeBackends = ref(2)
+const modalNodeLevel = ref(1)
+const modalFrontendIp = ref('')
+const modalBackendIps = ref<string[]>([])
+const editingNodeId = ref<number | null>(null) // 正在编辑的节点ID
+
+let nextAvailId = 1
+let nextCanvasId = 1
+
+function addAvailableNode() {
+  // 打开弹出窗口进行完整配置
+  modalNodeName.value = ''
+  modalNodeBackends.value = 2
+  modalNodeLevel.value = 1
+  modalFrontendIp.value = ''
+  modalBackendIps.value = Array(2).fill('')
+  editingNodeId.value = null
+  showModal.value = true
+}
+
+// 确认添加/编辑节点（从弹出窗口）
+function confirmAddNode() {
+  const name = modalNodeName.value.trim()
+  const n = Math.max(1, Math.min(8, Number(modalNodeBackends.value) || 1))
+  const level = Math.max(1, Number(modalNodeLevel.value) || 1)
+  const frontendIp = modalFrontendIp.value.trim()
+  const backendIps = modalBackendIps.value.map(ip => ip.trim()).filter(ip => ip !== '')
+  
+  if (!name) {
+    alert('请输入节点名称')
+    return
+  }
+  
+  if (!frontendIp) {
+    alert('请输入前端IP地址')
+    return
+  }
+  
+  if (backendIps.length !== n) {
+    alert('请输入所有后端IP地址')
+    return
+  }
+  
+  if (editingNodeId.value !== null) {
+    // 编辑现有节点
+    const nodeIndex = availableNodes.value.findIndex(n => n.id === editingNodeId.value)
+    if (nodeIndex >= 0) {
+      const oldNode = availableNodes.value[nodeIndex]
+      const updatedNode = {
+        id: editingNodeId.value,
+        name: name,
+        backends: n,
+        level: level,
+        frontendIp: frontendIp,
+        backendIps: backendIps
+      }
+      
+      // 更新可用节点列表
+      availableNodes.value[nodeIndex] = updatedNode
+      
+      // 同步更新画布中的对应节点
+      syncCanvasNodesWithAvailableNode(oldNode, updatedNode)
+    }
+    editingNodeId.value = null
+  } else {
+    // 添加新节点
+    availableNodes.value.push({
+      id: nextAvailId++,
+      name: name,
+      backends: n,
+      level: level,
+      frontendIp: frontendIp,
+      backendIps: backendIps
+    })
+  }
+  
+  // 重置表单和关闭弹窗
+  modalNodeName.value = ''
+  modalNodeBackends.value = 2
+  modalNodeLevel.value = 1
+  modalFrontendIp.value = ''
+  modalBackendIps.value = Array(2).fill('')
+  showModal.value = false
+}
+
+// 取消添加/编辑节点
+function cancelAddNode() {
+  editingNodeId.value = null
+  showModal.value = false
+}
+
+// 监听后端数量变化，动态调整后端IP输入框
+watch(modalNodeBackends, (newCount) => {
+  const currentCount = modalBackendIps.value.length
+  const n = Math.max(1, Math.min(8, Number(newCount) || 1))
+  
+  if (n > currentCount) {
+    // 增加后端IP输入框
+    for (let i = currentCount; i < n; i++) {
+      modalBackendIps.value.push('')
+    }
+  } else if (n < currentCount) {
+    // 减少后端IP输入框
+    modalBackendIps.value = modalBackendIps.value.slice(0, n)
+  }
+})
+
+// 编辑可用节点
+function editAvailableNode(node: AvailableNode) {
+  editingNodeId.value = node.id
+  modalNodeName.value = node.name
+  modalNodeBackends.value = node.backends
+  modalNodeLevel.value = node.level || 1
+  modalFrontendIp.value = node.frontendIp || ''
+  modalBackendIps.value = node.backendIps ? [...node.backendIps] : Array(node.backends).fill('')
+  showModal.value = true
+}
+
+// 删除可用节点
+function deleteAvailableNode(nodeId: number) {
+  if (confirm('确定要删除这个节点吗？')) {
+    const index = availableNodes.value.findIndex(n => n.id === nodeId)
+    if (index >= 0) {
+      availableNodes.value.splice(index, 1)
+    }
+  }
+}
+
+// 自动编排节点
+function autoArrangeNodes() {
+  if (availableNodes.value.length === 0) {
+    alert('没有可用的节点进行编排')
+    return
+  }
+  
+  // 获取尚未加入画布的节点
+  const unusedNodes = availableNodes.value.filter(availableNode => {
+    return !canvasNodes.value.some(canvasNode => 
+      canvasNode.sourceAvailableNodeId === availableNode.id
+    )
+  })
+  
+  if (unusedNodes.length === 0) {
+    alert('所有节点都已添加到画布中')
+    return
+  }
+  
+  // 按层级排序
+  const sortedNodes = unusedNodes.sort((a, b) => (a.level || 1) - (b.level || 1))
+  
+  // 计算每层的节点数量
+  const levelCounts = new Map<number, number>()
+  sortedNodes.forEach(node => {
+    const level = node.level || 1
+    levelCounts.set(level, (levelCounts.get(level) || 0) + 1)
+  })
+  
+  // 计算每层的起始位置
+  const levelPositions = new Map<number, number>()
+  let currentX = 12
+  const maxLevel = Math.max(...Array.from(levelCounts.keys()))
+  
+  for (let level = 1; level <= maxLevel; level++) {
+    levelPositions.set(level, currentX)
+    const nodeCount = levelCounts.get(level) || 0
+    if (nodeCount > 0) {
+      currentX += NODE_WIDTH + 24 // 节点宽度 + 间距
+    }
+  }
+  
+  // 为每个层级计算Y位置
+  const levelYCounters = new Map<number, number>()
+  
+  // 添加节点到画布
+  sortedNodes.forEach(node => {
+    const level = node.level || 1
+    const x = levelPositions.get(level) || 12
+    const yCount = levelYCounters.get(level) || 0
+    const y = 12 + yCount * (nodeHeight(node.backends) + 24) // 节点高度 + 间距
+    
+    canvasNodes.value.push({
+      id: nextCanvasId++,
+      name: node.name,
+      backends: node.backends,
+      frontendIp: node.frontendIp,
+      backendIps: node.backendIps,
+      sourceAvailableNodeId: node.id,
+      x: x,
+      y: y
+    })
+    
+    levelYCounters.set(level, yCount + 1)
+  })
+  
+  alert(`已自动编排 ${sortedNodes.length} 个节点到画布中`)
+}
+
+// 同步画布节点与可用节点的信息
+function syncCanvasNodesWithAvailableNode(oldNode: AvailableNode, updatedNode: AvailableNode) {
+  // 查找画布中所有基于此可用节点创建的节点
+  const canvasNodesToUpdate = canvasNodes.value.filter(canvasNode => {
+    // 优先使用sourceAvailableNodeId进行匹配，如果没有则使用原有的匹配方式
+    if (canvasNode.sourceAvailableNodeId !== undefined) {
+      return canvasNode.sourceAvailableNodeId === updatedNode.id
+    } else {
+      // 兼容旧的匹配方式（用于已存在的画布节点）
+      return canvasNode.name === oldNode.name && 
+             canvasNode.backends === oldNode.backends &&
+             canvasNode.frontendIp === oldNode.frontendIp
+    }
+  })
+  
+  // 更新匹配的画布节点
+  canvasNodesToUpdate.forEach(canvasNode => {
+    canvasNode.name = updatedNode.name
+    canvasNode.backends = updatedNode.backends
+    canvasNode.frontendIp = updatedNode.frontendIp
+    canvasNode.backendIps = updatedNode.backendIps ? [...updatedNode.backendIps] : undefined
+    canvasNode.sourceAvailableNodeId = updatedNode.id // 确保ID关联正确
+    
+    // 如果后端数量发生变化，需要处理连接
+    if (oldNode.backends !== updatedNode.backends) {
+      handleBackendCountChange(canvasNode, oldNode.backends, updatedNode.backends)
+    }
+  })
+}
+
+// 处理后端数量变化时的连接调整
+function handleBackendCountChange(canvasNode: CanvasNode, oldBackendCount: number, newBackendCount: number) {
+  if (newBackendCount < oldBackendCount) {
+    // 后端数量减少，移除多余的连接
+    connections.value = connections.value.filter(conn => {
+      if (conn.from.nodeId === canvasNode.id && conn.from.kind === 'backend') {
+        const backendIndex = conn.from.backendIndex ?? 0
+        return backendIndex < newBackendCount
+      }
+      return true
+    })
+  }
+  // 如果后端数量增加，不需要特殊处理，新的后端端口会自动显示
+}
+
+const canvasRef = ref<HTMLDivElement | null>(null)
+const canvasNodes = ref<CanvasNode[]>([])
+const connections = ref<Connection[]>([])
+const canvasWidth = ref(800)
+const canvasHeight = ref(520)
+
+// 攻击目标
+const attackTarget = reactive({
+  ip: '',
+  x: 0,
+  y: 0
+})
+
+// 攻击目标尺寸常量
+const TARGET_SIZE = 60
+const TARGET_MARGIN = 20
+
+// 更新攻击目标位置
+function updateTargetPosition() {
+  attackTarget.x = canvasWidth.value - TARGET_SIZE - TARGET_MARGIN
+  attackTarget.y = canvasHeight.value - TARGET_SIZE - TARGET_MARGIN - 30 // 为IP输入框留出空间
+}
+
+// 监听画布尺寸变化，更新攻击目标位置
+watch([canvasWidth, canvasHeight], updateTargetPosition, { immediate: true })
+
+// 状态持久化相关
+const STORAGE_KEY = 'topology-designer-state'
+
+// 保存状态到localStorage
+function saveState() {
+  const state = {
+    availableNodes: availableNodes.value,
+    canvasNodes: canvasNodes.value,
+    connections: connections.value,
+    attackTarget: {
+      ip: attackTarget.ip,
+      x: attackTarget.x,
+      y: attackTarget.y
+    },
+    canvasWidth: canvasWidth.value,
+    canvasHeight: canvasHeight.value,
+    nextAvailId: nextAvailId,
+    nextCanvasId: nextCanvasId
+  }
+  
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state))
+    console.log('状态已保存到localStorage')
+  } catch (error) {
+    console.error('保存状态失败:', error)
+  }
+}
+
+// 从localStorage恢复状态
+function loadState() {
+  try {
+    const savedState = localStorage.getItem(STORAGE_KEY)
+    if (!savedState) return false
+    
+    const state = JSON.parse(savedState)
+    
+    // 恢复数据
+    availableNodes.value = state.availableNodes || []
+    canvasNodes.value = state.canvasNodes || []
+    connections.value = state.connections || []
+    
+    if (state.attackTarget) {
+      attackTarget.ip = state.attackTarget.ip || ''
+      attackTarget.x = state.attackTarget.x || 0
+      attackTarget.y = state.attackTarget.y || 0
+    }
+    
+    if (state.canvasWidth) canvasWidth.value = state.canvasWidth
+    if (state.canvasHeight) canvasHeight.value = state.canvasHeight
+    if (state.nextAvailId) nextAvailId = state.nextAvailId
+    if (state.nextCanvasId) nextCanvasId = state.nextCanvasId
+    
+    console.log('状态已从localStorage恢复')
+    return true
+  } catch (error) {
+    console.error('恢复状态失败:', error)
+    return false
+  }
+}
+
+// 清空所有状态
+function clearState() {
+  if (confirm('确定要清空所有拓扑结构吗？此操作不可撤销。')) {
+    availableNodes.value = []
+    canvasNodes.value = []
+    connections.value = []
+    attackTarget.ip = ''
+    canvasWidth.value = 800
+    canvasHeight.value = 520
+    nextAvailId = 1
+    nextCanvasId = 1
+    updateTargetPosition()
+    
+    // 清除localStorage
+    localStorage.removeItem(STORAGE_KEY)
+    console.log('所有状态已清空')
+  }
+}
+
+// 点击右侧列表添加到画布（自动排布）
+function addNodeToCanvas(base: AvailableNode) {
+  if (!canvasRef.value) return
+  const rect = canvasRef.value.getBoundingClientRect()
+  const idx = canvasNodes.value.length
+  const gap = 24
+  // 更稳健的宽高兜底，避免出现极小宽度（如 1.33px）导致节点被限制在不可见区域
+  const effWidthRaw = Math.max(rect.width, canvasRef.value.clientWidth || 0, canvasRef.value.offsetWidth || 0)
+  const effHeightRaw = Math.max(rect.height, canvasRef.value.clientHeight || 0, canvasRef.value.offsetHeight || 0)
+  const effWidth = Math.max(effWidthRaw, NODE_WIDTH + 100) // 至少为节点宽度+余量
+  const effHeight = Math.max(effHeightRaw, 400) // 至少 400px 高
+  const rowWidth = Math.max(1, Math.floor((effWidth - 24) / (NODE_WIDTH + gap)))
+  const row = Math.floor(idx / rowWidth)
+  const col = idx % rowWidth
+  const x = 12 + col * (NODE_WIDTH + gap)
+  const y = 12 + row * (NODE_HEADER + NODE_PADDING + base.backends * BACKEND_ROW + NODE_PADDING + gap)
+  canvasNodes.value.push({ 
+    id: nextCanvasId++, 
+    name: base.name, 
+    backends: base.backends, 
+    frontendIp: base.frontendIp,
+    backendIps: base.backendIps,
+    sourceAvailableNodeId: base.id,
+    x: Math.max(0, Math.min(x, effWidth - NODE_WIDTH - 12)), 
+    y: Math.max(0, Math.min(y, effHeight - nodeHeight(base.backends) - 12)) 
+  })
+  // 调试日志：确认添加行为与坐标
+  console.log('[TopologyDesigner] addNodeToCanvas', { name: base.name, backends: base.backends, effWidth, effHeight, rectWidth: rect.width, cw: canvasRef.value.clientWidth, ow: canvasRef.value.offsetWidth })
+}
+
+// 画布节点拖动
+const dragging = reactive<{ nodeId: number | null; offsetX: number; offsetY: number }>({ nodeId: null, offsetX: 0, offsetY: 0 })
+function onNodeMouseDown(e: MouseEvent, node: CanvasNode) {
+  if (e.button !== 0) return
+  const target = e.currentTarget as HTMLElement
+  const rect = target.getBoundingClientRect()
+  dragging.nodeId = node.id
+  dragging.offsetX = e.clientX - rect.left
+  dragging.offsetY = e.clientY - rect.top
+  window.addEventListener('mousemove', onWindowMouseMove)
+  window.addEventListener('mouseup', onWindowMouseUp, { once: true })
+}
+function onWindowMouseMove(e: MouseEvent) {
+  if (!canvasRef.value || !dragging.nodeId) return
+  const rect = canvasRef.value.getBoundingClientRect()
+  const node = canvasNodes.value.find(n => n.id === dragging.nodeId)
+  if (!node) return
+  const nx = e.clientX - rect.left - dragging.offsetX
+  const ny = e.clientY - rect.top - dragging.offsetY
+  node.x = Math.max(0, Math.min(rect.width - NODE_WIDTH, nx))
+  node.y = Math.max(0, Math.min(rect.height - nodeHeight(node.backends), ny))
+}
+function onWindowMouseUp() {
+  dragging.nodeId = null
+  window.removeEventListener('mousemove', onWindowMouseMove)
+}
+
+// 连线相关
+const NODE_WIDTH = 180
+const NODE_HEADER = 40 // 更新为实际头部高度（min-height: 32px + padding）
+const BACKEND_ROW = 26
+const BACKEND_GAP = 6 // 与 .backends { gap: 6px } 保持一致
+const NODE_PADDING = 8
+// 前端端口在节点内的位置（与样式保持一致，便于连线落在圆点中心）
+const FRONT_PORT_OFFSET_X = 13 // left 8px + 半径 5px
+const FRONT_PORT_OFFSET_Y = 16 // top 11px + 半径 5px（与CSS保持一致）
+// 后端端口在节点内的位置（与样式保持一致）
+const BACK_PORT_OFFSET_X = NODE_WIDTH - 13 // right 8px + 半径 5px
+
+function nodeHeight(backends: number) {
+  return NODE_HEADER + NODE_PADDING + backends * BACKEND_ROW + NODE_PADDING
+}
+function portPoint(node: CanvasNode | null, port: Port) {
+  if (port.kind === 'target') {
+    // 攻击目标的中心点
+    return { x: attackTarget.x + TARGET_SIZE / 2, y: attackTarget.y + TARGET_SIZE / 2 }
+  }
+  
+  if (!node) return { x: 0, y: 0 }
+  
+  const x = node.x
+  const y = node.y
+  if (port.kind === 'frontend') {
+    return { x: x + FRONT_PORT_OFFSET_X, y: y + FRONT_PORT_OFFSET_Y }
+  } else {
+    const idx = port.backendIndex ?? 0
+    // 计算后端行的中心位置，与CSS的top: 50%保持一致
+    const rowTop = NODE_HEADER + NODE_PADDING + idx * (BACKEND_ROW + BACKEND_GAP)
+    const offsetY = rowTop + BACKEND_ROW / 2
+    return { x: x + BACK_PORT_OFFSET_X, y: y + offsetY }
+  }
+}
+
+const linkingFrom = ref<Port | null>(null)
+const linkingCursor = reactive<{ x: number; y: number }>({ x: 0, y: 0 })
+function beginLinkFrom(port: Port, e: MouseEvent) {
+  e.stopPropagation()
+  // 仅允许从后端端口发起连线
+  if (port.kind !== 'backend') return
+  linkingFrom.value = port
+  window.addEventListener('mousemove', onLinkMouseMove)
+  window.addEventListener('mouseup', cancelLink)
+}
+function onLinkMouseMove(e: MouseEvent) { linkingCursor.x = e.clientX; linkingCursor.y = e.clientY }
+function finishLinkTo(target: Port, e: MouseEvent) {
+  e.stopPropagation()
+  if (!linkingFrom.value) return
+  // 允许连接到"前端"端口或"攻击目标"，且不可连接同一节点
+  if (target.kind !== 'frontend' && target.kind !== 'target') return
+  if (linkingFrom.value.nodeId !== target.nodeId) {
+    connections.value.push({ from: linkingFrom.value, to: target })
+  }
+  cancelLink()
+}
+function cancelLink() {
+  linkingFrom.value = null
+  window.removeEventListener('mousemove', onLinkMouseMove)
+  window.removeEventListener('mouseup', cancelLink)
+}
+
+const tempLine = computed(() => {
+  if (!linkingFrom.value || !canvasRef.value) return null
+  const fromNode = linkingFrom.value.nodeId === 'target' ? null : canvasNodes.value.find(n => n.id === linkingFrom.value!.nodeId) || null
+  const { x: fx, y: fy } = portPoint(fromNode, linkingFrom.value)
+  const rect = canvasRef.value.getBoundingClientRect()
+  return { x1: fx, y1: fy, x2: linkingCursor.x - rect.left, y2: linkingCursor.y - rect.top }
+})
+
+// 右键删除节点
+function onNodeContextMenu(e: MouseEvent, node: CanvasNode) {
+  e.preventDefault()
+  const id = node.id
+  const idx = canvasNodes.value.findIndex(n => n.id === id)
+  if (idx >= 0) canvasNodes.value.splice(idx, 1)
+  connections.value = connections.value.filter(c => c.from.nodeId !== id && c.to.nodeId !== id)
+}
+
+// 画布尺寸拖拽调整
+const resizing = reactive({ active: false, startX: 0, startY: 0, startW: 0, startH: 0 })
+function startResize(e: MouseEvent) {
+  e.preventDefault()
+  resizing.active = true
+  resizing.startX = e.clientX
+  resizing.startY = e.clientY
+  resizing.startW = canvasWidth.value
+  resizing.startH = canvasHeight.value
+  window.addEventListener('mousemove', onResizing)
+  window.addEventListener('mouseup', stopResize, { once: true })
+}
+function onResizing(e: MouseEvent) {
+  if (!resizing.active) return
+  const dx = e.clientX - resizing.startX
+  const dy = e.clientY - resizing.startY
+  // 同时支持向右和向下拖拽，宽度无上限
+  canvasWidth.value = Math.max(400, resizing.startW + dx)
+  canvasHeight.value = Math.max(300, resizing.startH + dy)
+}
+function stopResize() {
+  resizing.active = false
+  window.removeEventListener('mousemove', onResizing)
+}
+
+// 自动保存机制
+let saveTimer: number | null = null
+
+function autoSave() {
+  if (saveTimer) {
+    clearTimeout(saveTimer)
+  }
+  saveTimer = setTimeout(() => {
+    saveState()
+    saveTimer = null
+  }, 1000) // 1秒后保存，避免频繁保存
+}
+
+// 监听状态变化，触发自动保存
+watch([availableNodes, canvasNodes, connections, attackTarget, canvasWidth, canvasHeight], autoSave, { deep: true })
+
+// 组件挂载时恢复状态
+onMounted(() => {
+  const restored = loadState()
+  if (restored) {
+    // 如果恢复了状态，需要重新计算攻击目标位置
+    updateTargetPosition()
+  }
+})
+
+// 组件卸载时清理定时器
+onUnmounted(() => {
+  if (saveTimer) {
+    clearTimeout(saveTimer)
+    saveTimer = null
+  }
+})
+
+// 生成攻击链
+async function generateAttackChain() {
+  // 检查是否有节点和连接
+  if (canvasNodes.value.length === 0) {
+    alert('请先添加节点到画布')
+    return
+  }
+  
+  if (connections.value.length === 0) {
+    alert('请先建立节点之间的连接')
+    return
+  }
+  
+  // 检查是否设置了攻击目标IP
+  if (!attackTarget.ip.trim()) {
+    alert('请设置攻击目标IP地址')
+    return
+  }
+  
+  try {
+    // 生成CSV数据
+    const csvData = generateAttackChainCSV()
+    
+    // 发送到指定端口
+    await sendAttackChainToServer(csvData)
+    
+    alert('攻击链数据已发送到服务器！')
+  } catch (error) {
+    console.error('生成攻击链时出错:', error)
+    alert('发送攻击链数据时出错，请检查网络连接和服务器状态')
+  }
+}
+
+// 生成攻击链CSV数据
+function generateAttackChainCSV(): string {
+  const csvRows: string[] = []
+  
+  // CSV头部
+  csvRows.push('parent_drs_in_ip,parent_drs_backend_ip,child_drs_in_ips')
+  
+  // 用于跟踪已处理的parent+backend组合
+  const processedCombinations = new Set<string>()
+  
+  // 分析每个连接
+  for (const connection of connections.value) {
+    // 获取源节点（parent）
+    const parentNode = canvasNodes.value.find(n => n.id === connection.from.nodeId)
+    if (!parentNode || !parentNode.frontendIp || !parentNode.backendIps) continue
+    
+    // 获取后端IP（根据连接的后端索引）
+    const backendIndex = connection.from.backendIndex ?? 0
+    const parentBackendIp = parentNode.backendIps[backendIndex]
+    if (!parentBackendIp) continue
+    
+    // 创建parent+backend组合的唯一标识
+    const combinationKey = `${parentNode.frontendIp},${parentBackendIp}`
+    
+    // 如果已经处理过这个parent+backend组合，跳过
+    if (processedCombinations.has(combinationKey)) continue
+    
+    // 查找从同一个后端IP连接出去的所有目标
+    const connectionsFromSameBackend = connections.value.filter(conn => 
+      conn.from.nodeId === parentNode.id && 
+      conn.from.backendIndex === backendIndex
+    )
+    
+    const childIps: string[] = []
+    
+    // 处理连接到其他节点的情况
+    const nodeConnections = connectionsFromSameBackend.filter(conn => conn.to.kind !== 'target')
+    for (const conn of nodeConnections) {
+      const child = canvasNodes.value.find(n => n.id === conn.to.nodeId)
+      if (child?.frontendIp) {
+        childIps.push(child.frontendIp)
+      }
+    }
+    
+    // 处理连接到攻击目标的情况
+    const targetConnections = connectionsFromSameBackend.filter(conn => conn.to.kind === 'target')
+    if (targetConnections.length > 0 && attackTarget.ip.trim()) {
+      childIps.push(attackTarget.ip.trim())
+    }
+    
+    // 生成CSV行
+    if (childIps.length > 0) {
+      // 去重并排序
+      const uniqueChildIps = [...new Set(childIps)].sort()
+      const childIpsString = `"${uniqueChildIps.join(',')}"`
+      csvRows.push(`${parentNode.frontendIp},${parentBackendIp},${childIpsString}`)
+      
+      // 标记为已处理
+      processedCombinations.add(combinationKey)
+    }
+  }
+  
+  return csvRows.join('\n')
+}
+
+// 测试服务器连接
+async function testConnection() {
+  const serverUrl = 'http://localhost:3620'
+  
+  try {
+    console.log('测试服务器连接...')
+    console.log('服务器地址:', serverUrl)
+    
+    const response = await fetch(serverUrl, {
+      method: 'POST',
+      mode: 'cors',
+      headers: {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Accept': 'text/plain',
+      },
+      body: 'test connection'
+    })
+    
+    console.log('服务器响应状态:', response.status)
+    console.log('服务器响应头:', Object.fromEntries(response.headers.entries()))
+    
+    if (!response.ok) {
+      const errorText = await response.text()
+      throw new Error(`服务器响应错误: ${response.status} ${response.statusText}\n响应内容: ${errorText}`)
+    }
+    
+    const responseText = await response.text()
+    console.log('服务器响应内容:', responseText)
+    alert('✅ 服务器连接测试成功！')
+    
+  } catch (error) {
+    console.error('连接测试失败:', error)
+    
+    if (error instanceof TypeError && error.message.includes('fetch')) {
+      alert(`❌ 网络连接失败: 无法连接到服务器 ${serverUrl}。请检查:\n1. 服务器是否运行在 ${serverUrl}\n2. 网络连接是否正常\n3. 防火墙设置`)
+    } else if (error instanceof Error) {
+      alert(`❌ 连接测试失败: ${error.message}`)
+    } else {
+      alert(`❌ 未知错误: ${String(error)}`)
+    }
+  }
+}
+
+// 发送攻击链数据到服务器
+async function sendAttackChainToServer(csvData: string): Promise<void> {
+  const serverUrl = 'http://localhost:3620'
+  
+  try {
+    console.log('开始发送攻击链数据...')
+    console.log('服务器地址:', serverUrl)
+    console.log('数据内容:', csvData)
+    
+    const response = await fetch(serverUrl, {
+      method: 'POST',
+      mode: 'cors', // 明确指定CORS模式
+      headers: {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Accept': 'text/plain',
+      },
+      body: csvData
+    })
+    
+    console.log('服务器响应状态:', response.status)
+    console.log('服务器响应头:', Object.fromEntries(response.headers.entries()))
+    
+    if (!response.ok) {
+      const errorText = await response.text()
+      throw new Error(`服务器响应错误: ${response.status} ${response.statusText}\n响应内容: ${errorText}`)
+    }
+    
+    const responseText = await response.text()
+    console.log('服务器响应内容:', responseText)
+    console.log('攻击链数据发送成功')
+  } catch (error) {
+    console.error('发送数据失败:', error)
+    
+    // 提供更详细的错误信息
+    if (error instanceof TypeError && error.message.includes('fetch')) {
+      throw new Error(`网络连接失败: 无法连接到服务器 ${serverUrl}。请检查:\n1. 服务器是否运行在 ${serverUrl}\n2. 网络连接是否正常\n3. 防火墙设置`)
+    } else if (error instanceof Error) {
+      throw new Error(`发送失败: ${error.message}`)
+    } else {
+      throw new Error(`未知错误: ${String(error)}`)
+    }
+  }
+}
+</script>
+
+<template>
+  <div class="td-layout">
+    <main class="td-canvas" ref="canvasRef" tabindex="0" :style="{ width: canvasWidth + 'px', height: canvasHeight + 'px' }">
+      <div v-if="canvasNodes.length === 0" class="empty">空白画布，点击右侧节点添加</div>
+      <svg class="lines" :width="'100%'" :height="'100%'">
+        <g>
+          <line v-for="(c, i) in connections" :key="i"
+                :x1="portPoint(c.from.nodeId === 'target' ? null : canvasNodes.find(n=>n.id===c.from.nodeId) || null, c.from).x"
+                :y1="portPoint(c.from.nodeId === 'target' ? null : canvasNodes.find(n=>n.id===c.from.nodeId) || null, c.from).y"
+                :x2="portPoint(c.to.nodeId === 'target' ? null : canvasNodes.find(n=>n.id===c.to.nodeId) || null, c.to).x"
+                :y2="portPoint(c.to.nodeId === 'target' ? null : canvasNodes.find(n=>n.id===c.to.nodeId) || null, c.to).y"
+                :stroke="c.to.kind === 'target' ? '#dc2626' : '#64748b'" stroke-width="2" />
+          <line v-if="tempLine" :x1="tempLine.x1" :y1="tempLine.y1" :x2="tempLine.x2" :y2="tempLine.y2" stroke="#60a5fa" stroke-width="2" stroke-dasharray="4 4" />
+        </g>
+      </svg>
+
+      <div v-for="node in canvasNodes" :key="node.id" class="node" :style="{ left: node.x + 'px', top: node.y + 'px', width: NODE_WIDTH + 'px' }"
+           @mousedown.stop="onNodeMouseDown($event, node)" @contextmenu="onNodeContextMenu($event, node)">
+        <div class="header">
+          <div class="node-title">{{ node.name }}</div>
+          <div v-if="node.frontendIp" class="ip-info">前端: {{ node.frontendIp }}</div>
+        </div>
+        <div class="port front front-left" @mousedown.stop="beginLinkFrom({ nodeId: node.id, kind: 'frontend' }, $event)" title="从前端开始连线"></div>
+        <ul class="backends">
+          <li v-for="(_, idx) in node.backends" :key="idx">
+            <div class="backend-content">
+              <span class="backend-label">后端 {{ idx + 1 }}</span>
+              <span v-if="node.backendIps && node.backendIps[idx]" class="backend-ip">{{ node.backendIps[idx] }}</span>
+            </div>
+            <div class="port back" @mousedown.stop="beginLinkFrom({ nodeId: node.id, kind: 'backend', backendIndex: idx }, $event)" title="从后端开始连线"></div>
+          </li>
+        </ul>
+
+        <div class="front-hit" @mouseup.stop="finishLinkTo({ nodeId: node.id, kind: 'frontend' }, $event)"></div>
+        <ul class="backs-hit">
+          <li v-for="(_, idx) in node.backends" :key="idx"></li>
+        </ul>
+      </div>
+
+      <!-- 攻击目标 -->
+      <div class="attack-target" :style="{ left: attackTarget.x + 'px', top: attackTarget.y + 'px', width: TARGET_SIZE + 'px', height: TARGET_SIZE + 'px' }"
+           @mouseup.stop="finishLinkTo({ nodeId: 'target', kind: 'target' }, $event)" title="攻击目标">
+        <!-- 标靶图样 -->
+        <svg class="target-icon" :width="TARGET_SIZE" :height="TARGET_SIZE" viewBox="0 0 60 60">
+          <circle cx="30" cy="30" r="28" fill="#dc2626" stroke="#991b1b" stroke-width="2"/>
+          <circle cx="30" cy="30" r="22" fill="#ffffff" stroke="#dc2626" stroke-width="2"/>
+          <circle cx="30" cy="30" r="16" fill="#dc2626" stroke="#991b1b" stroke-width="2"/>
+          <circle cx="30" cy="30" r="10" fill="#ffffff" stroke="#dc2626" stroke-width="2"/>
+          <circle cx="30" cy="30" r="4" fill="#dc2626"/>
+          <line x1="2" y1="30" x2="58" y2="30" stroke="#991b1b" stroke-width="1"/>
+          <line x1="30" y1="2" x2="30" y2="58" stroke="#991b1b" stroke-width="1"/>
+        </svg>
+        <!-- IP输入框 -->
+        <input 
+          v-model="attackTarget.ip" 
+          class="target-ip-input" 
+          placeholder="目标IP"
+          @click.stop
+          @mousedown.stop />
+      </div>
+      
+      <!-- 右下角拖拽手柄 -->
+      <div class="resize-handle" @mousedown="startResize" title="拖拽调整画布大小"></div>
+    </main>
+
+    <aside class="td-sidebar">
+      <h3>可用节点</h3>
+      <div class="form">
+        <button class="primary" @click="addAvailableNode">新增可用节点</button>
+        <button class="auto-arrange-btn" @click="autoArrangeNodes">自动编排</button>
+      </div>
+      <ul class="palette">
+        <li v-for="n in availableNodes" :key="n.id">
+          <div class="pal-node">
+            <div class="node-info" @click="addNodeToCanvas(n)" title="点击添加到画布">
+              <strong>{{ n.name }}</strong>
+              <span class="sub">后端 × {{ n.backends }} | 层级 {{ n.level || 1 }}</span>
+              <div v-if="n.frontendIp" class="ip-preview">前端: {{ n.frontendIp }}</div>
+            </div>
+            <div class="node-actions">
+              <button class="edit-btn" @click.stop="editAvailableNode(n)" title="编辑节点">✏️</button>
+              <button class="delete-btn" @click.stop="deleteAvailableNode(n.id)" title="删除节点">🗑️</button>
+            </div>
+          </div>
+        </li>
+      </ul>
+      
+      <!-- 生成攻击链按钮 -->
+      <div class="attack-chain-section">
+        <button class="generate-attack-chain-btn" @click="generateAttackChain">
+          发送攻击链数据
+        </button>
+        <button class="test-connection-btn" @click="testConnection">
+          测试连接
+        </button>
+        <div class="server-info">
+          <small>数据将发送到: localhost:3620</small>
+        </div>
+      </div>
+      
+      <!-- 状态管理按钮 -->
+      <div class="state-management-section">
+        <div class="state-buttons">
+          <button class="save-btn" @click="saveState" title="手动保存当前状态">
+            💾 保存状态
+          </button>
+          <button class="clear-btn" @click="clearState" title="清空所有拓扑结构">
+            🗑️ 清空画布
+          </button>
+        </div>
+        <div class="auto-save-info">
+          <small>💡 状态会自动保存，页面切换后自动恢复</small>
+        </div>
+      </div>
+    </aside>
+
+    <!-- 弹出窗口 -->
+    <div v-if="showModal" class="modal-overlay" @click="cancelAddNode">
+      <div class="modal" @click.stop>
+        <div class="modal-header">
+          <h3>{{ editingNodeId !== null ? '编辑节点' : '新增节点' }}</h3>
+          <button class="close-btn" @click="cancelAddNode">&times;</button>
+        </div>
+        <div class="modal-body">
+          <div class="form-group">
+            <label>节点名称:</label>
+            <input v-model="modalNodeName" placeholder="请输入节点名称" />
+          </div>
+          <div class="form-group">
+            <label>后端数量:</label>
+            <input type="number" min="1" max="8" v-model.number="modalNodeBackends" />
+          </div>
+          <div class="form-group">
+            <label>节点层级:</label>
+            <input type="number" min="1" max="10" v-model.number="modalNodeLevel" placeholder="1-10" />
+          </div>
+          <div class="form-group">
+            <label>前端IP地址:</label>
+            <input v-model="modalFrontendIp" placeholder="请输入前端IP地址" />
+          </div>
+          <div class="form-group">
+            <label>后端IP地址:</label>
+            <div v-for="(_, idx) in modalBackendIps" :key="idx" class="backend-ip-input">
+              <label>后端 {{ idx + 1 }}:</label>
+              <input v-model="modalBackendIps[idx]" :placeholder="'请输入后端' + (idx + 1) + 'IP地址'" />
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn-cancel" @click="cancelAddNode">取消</button>
+          <button class="btn-confirm" @click="confirmAddNode">{{ editingNodeId !== null ? '保存' : '确认' }}</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.td-layout { position: fixed; top: 0; right: 0; bottom: 0; left: 260px; display: flex; overflow-x: auto; }
+.td-canvas { position: relative; background: #fafafa; border: 1px dashed #e5e7eb; border-radius: 8px; overflow: hidden; user-select: none; outline: none; margin: 8px; flex-shrink: 0; }
+.lines { position: absolute; inset: 0; pointer-events: none; z-index: 2; }
+.empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #9ca3af; font-size: 14px; }
+
+.node { position: absolute; background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; box-shadow: 0 1px 2px rgba(0,0,0,.03); user-select: none; z-index: 1; }
+.header { min-height: 32px; padding: 4px 8px; border-bottom: 1px solid #f1f5f9; font-weight: 600; background: #f8fafc; cursor: move; border-top-left-radius: 8px; border-top-right-radius: 8px; }
+.node-title { font-size: 14px; line-height: 1.2; }
+.ip-info { font-size: 11px; color: #6b7280; font-weight: normal; margin-top: 2px; }
+.backends { list-style: none; padding: 8px; margin: 0; display: grid; gap: 6px; }
+.backends li { position: relative; display: flex; align-items: center; height: 26px; padding: 0 4px 0 8px; border: 1px dashed #e5e7eb; border-radius: 6px; }
+.backend-content { display: flex; flex-direction: column; align-items: center; justify-content: center; flex: 1; margin-right: 20px; }
+.backend-label { font-size: 12px; line-height: 1.2; }
+.backend-ip { font-size: 10px; color: #6b7280; margin-top: 1px; }
+.port { width: 10px; height: 10px; border-radius: 9999px; background: #22c55e; border: 1px solid #16a34a; }
+.port.front { position: absolute; top: 11px; }
+.port.front-left { left: 8px; }
+.port.back { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); width: 10px; height: 10px; }
+.front-hit { position: absolute; left: 0; top: 0; width: 32px; height: 32px; }
+.backs-hit { list-style: none; padding: 8px; margin: 0; }
+.backs-hit li { height: 26px; }
+
+.td-sidebar { width: 280px; flex-shrink: 0; border-left: 1px solid #e5e7eb; padding: 12px; overflow: auto; margin: 8px 8px 8px 0; }
+.form { display: grid; gap: 8px; margin-bottom: 12px; }
+.auto-arrange-btn { 
+  background: #10b981; 
+  color: #fff; 
+  border: none; 
+  padding: 8px 16px; 
+  border-radius: 6px; 
+  cursor: pointer; 
+  font-weight: 500; 
+  font-size: 14px;
+  transition: all 0.2s ease;
+}
+.auto-arrange-btn:hover { 
+  background: #059669; 
+  transform: translateY(-1px);
+  box-shadow: 0 2px 4px rgba(16, 185, 129, 0.3);
+}
+.inline { display: flex; align-items: center; gap: 8px; }
+input { border: 1px solid #d1d5db; border-radius: 6px; padding: 6px 8px; }
+.primary { background: #3b82f6; color: #fff; border: none; padding: 6px 10px; border-radius: 6px; cursor: pointer; }
+.palette { list-style: none; padding: 0; margin: 8px 0; display: grid; gap: 8px; }
+.pal-node { border: 1px solid #e5e7eb; border-radius: 8px; padding: 8px; display: flex; justify-content: space-between; align-items: flex-start; }
+.node-info { display: flex; flex-direction: column; gap: 2px; cursor: pointer; flex: 1; }
+.sub { color: #6b7280; font-size: 12px; }
+.ip-preview { color: #6b7280; font-size: 11px; }
+.node-actions { display: flex; gap: 4px; margin-left: 8px; }
+.edit-btn, .delete-btn { 
+  background: none; 
+  border: none; 
+  padding: 4px; 
+  cursor: pointer; 
+  border-radius: 4px; 
+  font-size: 14px;
+  transition: background-color 0.2s ease;
+}
+.edit-btn:hover { background: #f3f4f6; }
+.delete-btn:hover { background: #fef2f2; }
+
+/* 生成攻击链按钮样式 */
+.attack-chain-section { margin-top: 16px; padding-top: 12px; border-top: 1px solid #e5e7eb; }
+.generate-attack-chain-btn { 
+  width: 100%; 
+  background: #dc2626; 
+  color: #fff; 
+  border: none; 
+  padding: 12px 16px; 
+  border-radius: 8px; 
+  cursor: pointer; 
+  font-weight: 600; 
+  font-size: 14px;
+  transition: all 0.2s ease;
+  box-shadow: 0 2px 4px rgba(220, 38, 38, 0.2);
+}
+.generate-attack-chain-btn:hover { 
+  background: #b91c1c; 
+  transform: translateY(-1px);
+  box-shadow: 0 4px 8px rgba(220, 38, 38, 0.3);
+}
+.generate-attack-chain-btn:active { 
+  transform: translateY(0);
+  box-shadow: 0 2px 4px rgba(220, 38, 38, 0.2);
+}
+.test-connection-btn { 
+  width: 100%; 
+  background: #3b82f6; 
+  color: #fff; 
+  border: none; 
+  padding: 8px 16px; 
+  border-radius: 6px; 
+  cursor: pointer; 
+  font-weight: 500; 
+  font-size: 12px;
+  margin-top: 8px;
+  transition: all 0.2s ease;
+}
+.test-connection-btn:hover { 
+  background: #2563eb; 
+  transform: translateY(-1px);
+  box-shadow: 0 2px 4px rgba(59, 130, 246, 0.3);
+}
+.server-info { 
+  margin-top: 8px; 
+  text-align: center; 
+  color: #6b7280; 
+  font-size: 11px; 
+  line-height: 1.3;
+}
+
+/* 状态管理按钮样式 */
+.state-management-section { margin-top: 12px; padding-top: 12px; border-top: 1px solid #e5e7eb; }
+.state-buttons { display: flex; gap: 6px; margin-bottom: 8px; }
+.save-btn, .clear-btn { 
+  flex: 1; 
+  padding: 8px 12px; 
+  border: none; 
+  border-radius: 6px; 
+  cursor: pointer; 
+  font-size: 12px;
+  font-weight: 500;
+  transition: all 0.2s ease;
+}
+.save-btn { 
+  background: #10b981; 
+  color: #fff; 
+}
+.save-btn:hover { 
+  background: #059669; 
+  transform: translateY(-1px);
+  box-shadow: 0 2px 4px rgba(16, 185, 129, 0.3);
+}
+.clear-btn { 
+  background: #f59e0b; 
+  color: #fff; 
+}
+.clear-btn:hover { 
+  background: #d97706; 
+  transform: translateY(-1px);
+  box-shadow: 0 2px 4px rgba(245, 158, 11, 0.3);
+}
+.auto-save-info { 
+  text-align: center; 
+  color: #6b7280; 
+  font-size: 10px; 
+  line-height: 1.3;
+}
+
+/* 攻击目标样式 */
+.attack-target { position: absolute; z-index: 4; display: flex; flex-direction: column; align-items: center; cursor: crosshair; }
+.target-icon { filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.2)); transition: transform 0.2s ease; }
+.attack-target:hover .target-icon { transform: scale(1.1); }
+.target-ip-input { 
+  width: 80px; 
+  margin-top: 4px; 
+  padding: 2px 4px; 
+  border: 1px solid #dc2626; 
+  border-radius: 4px; 
+  font-size: 10px; 
+  text-align: center; 
+  background: rgba(255, 255, 255, 0.9);
+  color: #dc2626;
+  font-weight: 600;
+}
+.target-ip-input:focus { 
+  outline: none; 
+  border-color: #991b1b; 
+  background: #fff;
+  box-shadow: 0 0 0 2px rgba(220, 38, 38, 0.2);
+}
+.target-ip-input::placeholder { color: #fca5a5; }
+
+/* 右下角拖拽手柄 */
+.resize-handle { position: absolute; right: 0; bottom: 0; width: 16px; height: 16px; background: #3b82f6; border-radius: 2px; cursor: nwse-resize; z-index: 3; }
+.resize-handle:hover { background: #2563eb; }
+.resize-handle::after { content: ''; position: absolute; right: 2px; bottom: 2px; width: 0; height: 0; border-left: 4px solid transparent; border-right: 4px solid transparent; border-top: 4px solid #fff; }
+
+/* 弹出窗口样式 */
+.modal-overlay { position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0, 0, 0, 0.5); display: flex; align-items: center; justify-content: center; z-index: 1000; }
+.modal { background: #fff; border-radius: 8px; box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1); width: 90%; max-width: 520px; max-height: 90vh; overflow-y: auto; }
+.modal-header { display: flex; justify-content: space-between; align-items: center; padding: 16px 20px; border-bottom: 1px solid #e5e7eb; }
+.modal-header h3 { margin: 0; font-size: 18px; font-weight: 600; }
+.close-btn { background: none; border: none; font-size: 24px; cursor: pointer; color: #6b7280; }
+.close-btn:hover { color: #374151; }
+.modal-body { padding: 20px; }
+.form-group { margin-bottom: 16px; }
+.form-group label { display: block; margin-bottom: 4px; font-weight: 500; color: #374151; }
+.form-group input { width: 100%; padding: 8px 12px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 14px; box-sizing: border-box; }
+.form-group input:focus { outline: none; border-color: #3b82f6; box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.1); }
+.form-group input[readonly] { background-color: #f9fafb; color: #6b7280; }
+.backend-ip-input { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.backend-ip-input label { margin-bottom: 0; min-width: 80px; flex-shrink: 0; }
+.backend-ip-input input { flex: 1; padding: 8px 12px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 14px; box-sizing: border-box; }
+.modal-footer { display: flex; justify-content: flex-end; gap: 8px; padding: 16px 20px; border-top: 1px solid #e5e7eb; }
+.btn-cancel { padding: 8px 16px; border: 1px solid #d1d5db; background: #fff; color: #374151; border-radius: 6px; cursor: pointer; }
+.btn-cancel:hover { background: #f9fafb; }
+.btn-confirm { padding: 8px 16px; border: none; background: #3b82f6; color: #fff; border-radius: 6px; cursor: pointer; }
+.btn-confirm:hover { background: #2563eb; }
+</style>
+
+
