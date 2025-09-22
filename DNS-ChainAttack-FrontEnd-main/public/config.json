@@ -1,0 +1,15 @@
+{
+  "attackChain": {
+    "targetPort": 3620,
+    "targetHost": "localhost",
+    "protocol": "http",
+    "endpoints": {
+      "sendAttackData": "/api/attack/chain",
+      "getStatus": "/api/attack/status"
+    },
+    "timeout": 10000,
+    "retryCount": 3
+  },
+  "description": "DNS链式攻击前端配置文件",
+  "version": "1.0.0"
+}

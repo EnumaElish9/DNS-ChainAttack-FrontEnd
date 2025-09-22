@@ -1,5 +1,8 @@
 <script setup lang="ts">
 import { ref, reactive, computed, watch, onMounted, onUnmounted } from 'vue'
+import { configService } from '../services/configService'
+import { attackDataService, type AttackChainData } from '../services/attackDataService'
+import { csvService, type ChainStructure } from '../services/csvService'
 
 type AvailableNode = { id: number; name: string; backends: number; frontendIp?: string; backendIps?: string[]; level?: number }
 type CanvasNode = { id: number; name: string; backends: number; x: number; y: number; frontendIp?: string; backendIps?: string[]; sourceAvailableNodeId?: number }
@@ -8,6 +11,17 @@ type Connection = { from: Port; to: Port }
 
 // 可用节点列表，通过右侧表单新增
 const availableNodes = ref<AvailableNode[]>([])
+
+// 配置相关状态
+const configLoaded = ref(false)
+const targetServerInfo = ref('')
+const sendingStatus = ref<'idle' | 'sending' | 'success' | 'error'>('idle')
+const lastSendResult = ref('')
+
+// CSV导入导出相关状态
+const csvImportStatus = ref<'idle' | 'importing' | 'success' | 'error'>('idle')
+const csvExportStatus = ref<'idle' | 'exporting' | 'success' | 'error'>('idle')
+const lastCsvMessage = ref('')
 
 // 弹出窗口状态
 const showModal = ref(false)
@@ -538,12 +552,15 @@ function autoSave() {
 watch([availableNodes, canvasNodes, connections, attackTarget, canvasWidth, canvasHeight], autoSave, { deep: true })
 
 // 组件挂载时恢复状态
-onMounted(() => {
+onMounted(async () => {
   const restored = loadState()
   if (restored) {
     // 如果恢复了状态，需要重新计算攻击目标位置
     updateTargetPosition()
   }
+  
+  // 加载配置文件
+  await loadConfiguration()
 })
 
 // 组件卸载时清理定时器
@@ -553,6 +570,192 @@ onUnmounted(() => {
     saveTimer = null
   }
 })
+
+// 加载配置文件
+async function loadConfiguration() {
+  try {
+    const config = await configService.getConfig()
+    targetServerInfo.value = `${config.attackChain.protocol}://${config.attackChain.targetHost}:${config.attackChain.targetPort}`
+    configLoaded.value = true
+    console.log('配置加载成功:', config)
+  } catch (error) {
+    console.error('配置加载失败:', error)
+    targetServerInfo.value = '配置加载失败'
+  }
+}
+
+// 测试连接
+async function testConnection() {
+  if (!configLoaded.value) {
+    alert('配置尚未加载完成')
+    return
+  }
+  
+  try {
+    const config = await configService.getAttackChainConfig()
+    const baseUrl = await configService.getTargetUrl()
+    const testUrl = `${baseUrl}${config.endpoints.sendAttackData}`
+    
+    console.log('测试连接到:', testUrl)
+    
+    // 发送测试数据
+    const testData = {
+      test: true,
+      message: "Connection test",
+      timestamp: new Date().toISOString()
+    }
+    
+    // 创建超时控制器
+    const controller = new AbortController()
+    const timeoutId = setTimeout(() => {
+      controller.abort()
+    }, config.timeout)
+    
+    const response = await fetch(testUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json'
+      },
+      body: JSON.stringify(testData),
+      signal: controller.signal
+    })
+    
+    // 清除超时定时器
+    clearTimeout(timeoutId)
+    
+    if (response.ok) {
+      const responseText = await response.text()
+      alert(`连接测试成功！\n服务器: ${baseUrl}\n状态: ${response.status}\n响应: ${responseText}`)
+    } else {
+      const errorText = await response.text()
+      alert(`连接测试失败！\n服务器: ${baseUrl}\n状态: ${response.status}\n错误: ${errorText}`)
+    }
+  } catch (error) {
+    console.error('连接测试失败:', error)
+    if (error.name === 'AbortError') {
+      alert(`连接测试超时！\n请检查网络连接或服务器状态`)
+    } else if (error.name === 'TypeError' && error.message.includes('fetch')) {
+      alert(`网络连接失败！\n可能是CORS问题或网络不通\n错误: ${error.message}`)
+    } else {
+      alert(`连接测试失败: ${error instanceof Error ? error.message : '未知错误'}`)
+    }
+  }
+}
+
+// 导出链结构为CSV
+function exportChainStructure() {
+  try {
+    csvExportStatus.value = 'exporting'
+    
+    // 构建链结构数据
+    const chainStructure: ChainStructure = {
+      nodes: canvasNodes.value.map(node => ({
+        id: node.id,
+        name: node.name,
+        backends: node.backends,
+        frontendIp: node.frontendIp,
+        backendIps: node.backendIps,
+        level: node.level,
+        x: node.x,
+        y: node.y
+      })),
+      connections: connections.value,
+      attackTarget: attackTarget.ip ? {
+        ip: attackTarget.ip,
+        port: attackTarget.port || 80,
+        x: attackTarget.x || 0,
+        y: attackTarget.y || 0
+      } : undefined
+    }
+    
+    // 导出CSV文件
+    csvService.exportChainStructure(chainStructure)
+    
+    csvExportStatus.value = 'success'
+    lastCsvMessage.value = '链结构已成功导出为CSV文件'
+    alert('链结构已成功导出为CSV文件！')
+    
+  } catch (error) {
+    console.error('导出链结构失败:', error)
+    csvExportStatus.value = 'error'
+    lastCsvMessage.value = `导出失败: ${error instanceof Error ? error.message : '未知错误'}`
+    alert(`导出失败: ${error instanceof Error ? error.message : '未知错误'}`)
+  }
+}
+
+// 导入链结构从CSV文件
+function importChainStructure() {
+  const input = document.createElement('input')
+  input.type = 'file'
+  input.accept = '.csv'
+  input.onchange = async (event) => {
+    const file = (event.target as HTMLInputElement).files?.[0]
+    if (!file) return
+    
+    try {
+      csvImportStatus.value = 'importing'
+      
+      // 导入CSV文件
+      const chainStructure = await csvService.importChainStructure(file)
+      
+      // 验证数据
+      if (!chainStructure.nodes || chainStructure.nodes.length === 0) {
+        throw new Error('CSV文件中没有找到有效的节点数据')
+      }
+      
+      // 清空当前画布
+      canvasNodes.value = []
+      connections.value = []
+      
+      // 导入节点
+      let maxId = 0
+      chainStructure.nodes.forEach(nodeData => {
+        const node: CanvasNode = {
+          id: nodeData.id,
+          name: nodeData.name,
+          backends: nodeData.backends,
+          x: nodeData.x || 0,
+          y: nodeData.y || 0,
+          frontendIp: nodeData.frontendIp,
+          backendIps: nodeData.backendIps,
+          sourceAvailableNodeId: undefined
+        }
+        canvasNodes.value.push(node)
+        maxId = Math.max(maxId, node.id)
+      })
+      
+      // 导入连接
+      if (chainStructure.connections) {
+        connections.value = chainStructure.connections
+      }
+      
+      // 导入攻击目标
+      if (chainStructure.attackTarget) {
+        attackTarget.ip = chainStructure.attackTarget.ip
+        attackTarget.port = chainStructure.attackTarget.port
+        attackTarget.x = chainStructure.attackTarget.x || 0
+        attackTarget.y = chainStructure.attackTarget.y || 0
+        updateTargetPosition()
+      }
+      
+      // 更新ID计数器
+      nextCanvasId = maxId + 1
+      
+      csvImportStatus.value = 'success'
+      lastCsvMessage.value = `成功导入 ${chainStructure.nodes.length} 个节点和 ${chainStructure.connections.length} 个连接`
+      alert(`成功导入链结构！\n节点: ${chainStructure.nodes.length} 个\n连接: ${chainStructure.connections.length} 个`)
+      
+    } catch (error) {
+      console.error('导入链结构失败:', error)
+      csvImportStatus.value = 'error'
+      lastCsvMessage.value = `导入失败: ${error instanceof Error ? error.message : '未知错误'}`
+      alert(`导入失败: ${error instanceof Error ? error.message : '未知错误'}`)
+    }
+  }
+  
+  input.click()
+}
 
 // 生成攻击链
 async function generateAttackChain() {
@@ -573,16 +776,50 @@ async function generateAttackChain() {
     return
   }
   
+  // 检查配置是否已加载
+  if (!configLoaded.value) {
+    alert('配置尚未加载完成，请稍后再试')
+    return
+  }
+  
   try {
-    // 生成CSV数据
-    const csvData = generateAttackChainCSV()
+    sendingStatus.value = 'sending'
     
-    // 发送到指定端口
-    await sendAttackChainToServer(csvData)
+    // 构建攻击链数据
+    const attackData: AttackChainData = {
+      nodes: canvasNodes.value.map(node => ({
+        id: node.id,
+        name: node.name,
+        backends: node.backends,
+        frontendIp: node.frontendIp,
+        backendIps: node.backendIps,
+        level: node.level
+      })),
+      connections: connections.value,
+      targetNode: {
+        ip: attackTarget.ip,
+        port: attackTarget.port || 80
+      },
+      timestamp: new Date().toISOString(),
+      attackId: attackDataService.generateAttackId()
+    }
     
-    alert('攻击链数据已发送到服务器！')
+    // 发送攻击链数据
+    const result = await attackDataService.sendAttackChainData(attackData)
+    
+    if (result.success) {
+      sendingStatus.value = 'success'
+      lastSendResult.value = `发送成功！攻击ID: ${result.attackId}`
+      alert(`攻击链数据已发送到服务器！\n攻击ID: ${result.attackId}`)
+    } else {
+      sendingStatus.value = 'error'
+      lastSendResult.value = `发送失败: ${result.message}`
+      alert(`发送攻击链数据失败: ${result.message}`)
+    }
   } catch (error) {
     console.error('生成攻击链时出错:', error)
+    sendingStatus.value = 'error'
+    lastSendResult.value = `发送出错: ${error instanceof Error ? error.message : '未知错误'}`
     alert('发送攻击链数据时出错，请检查网络连接和服务器状态')
   }
 }
@@ -652,92 +889,7 @@ function generateAttackChainCSV(): string {
   return csvRows.join('\n')
 }
 
-// 测试服务器连接
-async function testConnection() {
-  const serverUrl = 'http://localhost:3620'
-  
-  try {
-    console.log('测试服务器连接...')
-    console.log('服务器地址:', serverUrl)
-    
-    const response = await fetch(serverUrl, {
-      method: 'POST',
-      mode: 'cors',
-      headers: {
-        'Content-Type': 'text/plain; charset=utf-8',
-        'Accept': 'text/plain',
-      },
-      body: 'test connection'
-    })
-    
-    console.log('服务器响应状态:', response.status)
-    console.log('服务器响应头:', Object.fromEntries(response.headers.entries()))
-    
-    if (!response.ok) {
-      const errorText = await response.text()
-      throw new Error(`服务器响应错误: ${response.status} ${response.statusText}\n响应内容: ${errorText}`)
-    }
-    
-    const responseText = await response.text()
-    console.log('服务器响应内容:', responseText)
-    alert('✅ 服务器连接测试成功！')
-    
-  } catch (error) {
-    console.error('连接测试失败:', error)
-    
-    if (error instanceof TypeError && error.message.includes('fetch')) {
-      alert(`❌ 网络连接失败: 无法连接到服务器 ${serverUrl}。请检查:\n1. 服务器是否运行在 ${serverUrl}\n2. 网络连接是否正常\n3. 防火墙设置`)
-    } else if (error instanceof Error) {
-      alert(`❌ 连接测试失败: ${error.message}`)
-    } else {
-      alert(`❌ 未知错误: ${String(error)}`)
-    }
-  }
-}
 
-// 发送攻击链数据到服务器
-async function sendAttackChainToServer(csvData: string): Promise<void> {
-  const serverUrl = 'http://localhost:3620'
-  
-  try {
-    console.log('开始发送攻击链数据...')
-    console.log('服务器地址:', serverUrl)
-    console.log('数据内容:', csvData)
-    
-    const response = await fetch(serverUrl, {
-      method: 'POST',
-      mode: 'cors', // 明确指定CORS模式
-      headers: {
-        'Content-Type': 'text/plain; charset=utf-8',
-        'Accept': 'text/plain',
-      },
-      body: csvData
-    })
-    
-    console.log('服务器响应状态:', response.status)
-    console.log('服务器响应头:', Object.fromEntries(response.headers.entries()))
-    
-    if (!response.ok) {
-      const errorText = await response.text()
-      throw new Error(`服务器响应错误: ${response.status} ${response.statusText}\n响应内容: ${errorText}`)
-    }
-    
-    const responseText = await response.text()
-    console.log('服务器响应内容:', responseText)
-    console.log('攻击链数据发送成功')
-  } catch (error) {
-    console.error('发送数据失败:', error)
-    
-    // 提供更详细的错误信息
-    if (error instanceof TypeError && error.message.includes('fetch')) {
-      throw new Error(`网络连接失败: 无法连接到服务器 ${serverUrl}。请检查:\n1. 服务器是否运行在 ${serverUrl}\n2. 网络连接是否正常\n3. 防火墙设置`)
-    } else if (error instanceof Error) {
-      throw new Error(`发送失败: ${error.message}`)
-    } else {
-      throw new Error(`未知错误: ${String(error)}`)
-    }
-  }
-}
 </script>
 
 <template>
@@ -829,14 +981,21 @@ async function sendAttackChainToServer(csvData: string): Promise<void> {
       
       <!-- 生成攻击链按钮 -->
       <div class="attack-chain-section">
-        <button class="generate-attack-chain-btn" @click="generateAttackChain">
-          发送攻击链数据
+        <button 
+          class="generate-attack-chain-btn" 
+          @click="generateAttackChain"
+          :disabled="sendingStatus === 'sending' || !configLoaded"
+        >
+          {{ sendingStatus === 'sending' ? '发送中...' : '发送攻击链数据' }}
         </button>
-        <button class="test-connection-btn" @click="testConnection">
+        <button class="test-connection-btn" @click="testConnection" :disabled="!configLoaded">
           测试连接
         </button>
         <div class="server-info">
-          <small>数据将发送到: localhost:3620</small>
+          <small>数据将发送到: {{ targetServerInfo || '加载配置中...' }}</small>
+        </div>
+        <div v-if="lastSendResult" class="send-result" :class="sendingStatus">
+          <small>{{ lastSendResult }}</small>
         </div>
       </div>
       
@@ -852,6 +1011,31 @@ async function sendAttackChainToServer(csvData: string): Promise<void> {
         </div>
         <div class="auto-save-info">
           <small>💡 状态会自动保存，页面切换后自动恢复</small>
+        </div>
+      </div>
+      
+      <!-- CSV导入导出按钮 -->
+      <div class="csv-management-section">
+        <div class="csv-buttons">
+          <button 
+            class="export-csv-btn" 
+            @click="exportChainStructure"
+            :disabled="csvExportStatus === 'exporting' || canvasNodes.length === 0"
+            title="将当前链结构导出为CSV文件"
+          >
+            {{ csvExportStatus === 'exporting' ? '导出中...' : '📄 导出CSV' }}
+          </button>
+          <button 
+            class="import-csv-btn" 
+            @click="importChainStructure"
+            :disabled="csvImportStatus === 'importing'"
+            title="从CSV文件导入链结构"
+          >
+            {{ csvImportStatus === 'importing' ? '导入中...' : '📂 导入CSV' }}
+          </button>
+        </div>
+        <div v-if="lastCsvMessage" class="csv-result" :class="csvImportStatus === 'success' || csvExportStatus === 'success' ? 'success' : csvImportStatus === 'error' || csvExportStatus === 'error' ? 'error' : 'info'">
+          <small>{{ lastCsvMessage }}</small>
         </div>
       </div>
     </aside>
@@ -1097,6 +1281,129 @@ input { border: 1px solid #d1d5db; border-radius: 6px; padding: 6px 8px; }
 .btn-cancel:hover { background: #f9fafb; }
 .btn-confirm { padding: 8px 16px; border: none; background: #3b82f6; color: #fff; border-radius: 6px; cursor: pointer; }
 .btn-confirm:hover { background: #2563eb; }
+
+/* 发送状态样式 */
+.send-result {
+  margin-top: 8px;
+  padding: 6px 8px;
+  border-radius: 4px;
+  text-align: center;
+  font-size: 11px;
+}
+
+.send-result.success {
+  background: #d1fae5;
+  color: #065f46;
+  border: 1px solid #a7f3d0;
+}
+
+.send-result.error {
+  background: #fee2e2;
+  color: #991b1b;
+  border: 1px solid #fca5a5;
+}
+
+.send-result.idle {
+  background: #f3f4f6;
+  color: #374151;
+  border: 1px solid #d1d5db;
+}
+
+.generate-attack-chain-btn:disabled {
+  background: #9ca3af;
+  cursor: not-allowed;
+  transform: none;
+}
+
+.generate-attack-chain-btn:disabled:hover {
+  background: #9ca3af;
+  transform: none;
+  box-shadow: none;
+}
+
+.test-connection-btn:disabled {
+  background: #9ca3af;
+  cursor: not-allowed;
+  transform: none;
+}
+
+.test-connection-btn:disabled:hover {
+  background: #9ca3af;
+  transform: none;
+  box-shadow: none;
+}
+
+/* CSV管理按钮样式 */
+.csv-management-section { 
+  margin-top: 12px; 
+  padding-top: 12px; 
+  border-top: 1px solid #e5e7eb; 
+}
+.csv-buttons { 
+  display: flex; 
+  gap: 6px; 
+  margin-bottom: 8px; 
+}
+.export-csv-btn, .import-csv-btn { 
+  flex: 1; 
+  padding: 8px 12px; 
+  border: none; 
+  border-radius: 6px; 
+  cursor: pointer; 
+  font-size: 12px;
+  font-weight: 500;
+  transition: all 0.2s ease;
+}
+.export-csv-btn { 
+  background: #10b981; 
+  color: white; 
+}
+.export-csv-btn:hover:not(:disabled) { 
+  background: #059669; 
+  transform: translateY(-1px);
+  box-shadow: 0 2px 4px rgba(16, 185, 129, 0.3);
+}
+.import-csv-btn { 
+  background: #3b82f6; 
+  color: white; 
+}
+.import-csv-btn:hover:not(:disabled) { 
+  background: #2563eb; 
+  transform: translateY(-1px);
+  box-shadow: 0 2px 4px rgba(59, 130, 246, 0.3);
+}
+.export-csv-btn:disabled, .import-csv-btn:disabled {
+  background: #9ca3af;
+  cursor: not-allowed;
+  transform: none;
+}
+.export-csv-btn:disabled:hover, .import-csv-btn:disabled:hover {
+  background: #9ca3af;
+  transform: none;
+  box-shadow: none;
+}
+.csv-result {
+  margin-top: 8px;
+  padding: 6px 8px;
+  border-radius: 4px;
+  text-align: center;
+  font-size: 11px;
+}
+.csv-result.success {
+  background: #d1fae5;
+  color: #065f46;
+  border: 1px solid #a7f3d0;
+}
+.csv-result.error {
+  background: #fee2e2;
+  color: #991b1b;
+  border: 1px solid #fca5a5;
+}
+.csv-result.info {
+  background: #dbeafe;
+  color: #1e40af;
+  border: 1px solid #93c5fd;
+}
 </style>
 
 
