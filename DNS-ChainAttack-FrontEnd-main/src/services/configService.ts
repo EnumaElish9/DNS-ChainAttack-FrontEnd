@@ -104,11 +104,12 @@ class ConfigService {
    * @returns Promise<string>
    */
   async getSendAttackDataUrl(): Promise<string> {
-    const baseUrl = await this.getTargetUrl()
     const attackConfig = await this.getAttackChainConfig()
-    return `${baseUrl}${attackConfig.endpoints.sendAttackData}`
+    // 使用代理路径避免CORS问题
+    return attackConfig.endpoints.sendAttackData
   }
 }
 
 // 导出单例实例
 export const configService = new ConfigService()
+

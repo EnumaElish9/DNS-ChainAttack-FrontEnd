@@ -1,4 +1,5 @@
 import { configService, type AttackChainConfig } from './configService'
+import { attackChainService, type AttackChainCsvData } from './attackChainService'
 
 // 攻击链数据类型定义
 export interface AttackChainData {
@@ -49,19 +50,36 @@ class AttackDataService {
       await this.init()
     }
 
+    // 转换为CSV格式
+    const csvData = attackChainService.convertTopologyToAttackChain(
+      attackData.nodes,
+      attackData.connections,
+      attackData.targetNode
+    )
+
+    // 验证数据
+    const validation = attackChainService.validateAttackData(csvData)
+    if (!validation.valid) {
+      throw new Error(`数据验证失败: ${validation.errors.join(', ')}`)
+    }
+
     const url = await configService.getSendAttackDataUrl()
     
     try {
       console.log('发送攻击链数据到:', url)
-      console.log('攻击数据:', attackData)
+      console.log('攻击链CSV数据:', csvData)
+
+      // 生成CSV字符串
+      const csvString = attackChainService.generateCsvString(csvData)
+      console.log('发送的CSV内容:', csvString)
 
       const response = await fetch(url, {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json',
-          'Accept': 'application/json'
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Accept': 'text/plain'
         },
-        body: JSON.stringify(attackData),
+        body: csvString,
         signal: this.createTimeoutSignal(this.config!.timeout)
       })
 
@@ -69,15 +87,27 @@ class AttackDataService {
         throw new Error(`HTTP error! status: ${response.status}`)
       }
 
-      // 服务器返回的是文本响应，不是JSON
+      // 服务器返回的是文本响应
       const responseText = await response.text()
       console.log('攻击数据发送成功:', responseText)
 
+      // 成功发送后下载CSV文件进行验证
+      try {
+        attackChainService.downloadCsvFile(csvString, `sent_attack_chain_${csvData.attackId}.csv`)
+        console.log('验证CSV文件已下载')
+      } catch (downloadError) {
+        console.warn('下载验证CSV文件失败:', downloadError)
+      }
+
       return {
         success: true,
-        message: '攻击链数据发送成功',
-        attackId: attackData.attackId,
-        data: { response: responseText }
+        message: '攻击链数据发送成功，验证文件已下载',
+        attackId: csvData.attackId,
+        data: { 
+          response: responseText,
+          csvData: csvData,
+          rowCount: csvData.rows.length
+        }
       }
     } catch (error) {
       console.error('发送攻击链数据失败:', error)
@@ -107,14 +137,23 @@ class AttackDataService {
     await new Promise(resolve => setTimeout(resolve, 1000 * attempt))
 
     try {
+      // 转换为CSV格式
+      const csvData = attackChainService.convertTopologyToAttackChain(
+        attackData.nodes,
+        attackData.connections,
+        attackData.targetNode
+      )
+
       const url = await configService.getSendAttackDataUrl()
+      const csvString = attackChainService.generateCsvString(csvData)
+      
       const response = await fetch(url, {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json',
-          'Accept': 'application/json'
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Accept': 'text/plain'
         },
-        body: JSON.stringify(attackData),
+        body: csvString,
         signal: this.createTimeoutSignal(this.config!.timeout)
       })
 
@@ -122,15 +161,27 @@ class AttackDataService {
         throw new Error(`HTTP error! status: ${response.status}`)
       }
 
-      // 服务器返回的是文本响应，不是JSON
+      // 服务器返回的是文本响应
       const responseText = await response.text()
       console.log('重试发送成功:', responseText)
 
+      // 成功发送后下载CSV文件进行验证
+      try {
+        attackChainService.downloadCsvFile(csvString, `sent_attack_chain_retry_${attempt}_${csvData.attackId}.csv`)
+        console.log(`重试第${attempt}次验证CSV文件已下载`)
+      } catch (downloadError) {
+        console.warn('下载验证CSV文件失败:', downloadError)
+      }
+
       return {
         success: true,
-        message: `攻击链数据发送成功（第 ${attempt} 次重试）`,
-        attackId: attackData.attackId,
-        data: { response: responseText }
+        message: `攻击链数据发送成功（第 ${attempt} 次重试），验证文件已下载`,
+        attackId: csvData.attackId,
+        data: { 
+          response: responseText,
+          csvData: csvData,
+          rowCount: csvData.rows.length
+        }
       }
     } catch (error) {
       console.error(`第 ${attempt} 次重试失败:`, error)

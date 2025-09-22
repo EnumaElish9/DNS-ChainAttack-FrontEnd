@@ -591,33 +591,35 @@ async function testConnection() {
     return
   }
   
+  let config, baseUrl, testUrl
+  
   try {
-    const config = await configService.getAttackChainConfig()
-    const baseUrl = await configService.getTargetUrl()
-    const testUrl = `${baseUrl}${config.endpoints.sendAttackData}`
+    config = await configService.getAttackChainConfig()
+    baseUrl = await configService.getTargetUrl()
+    // 使用代理路径避免CORS问题
+    testUrl = config.endpoints.sendAttackData
     
     console.log('测试连接到:', testUrl)
     
-    // 发送测试数据
-    const testData = {
-      test: true,
-      message: "Connection test",
-      timestamp: new Date().toISOString()
-    }
+    // 发送测试数据（使用CSV格式）
+    const testCsvData = `parent_drs_in_ip,parent_drs_backend_ip,child_drs_in_ips
+192.168.1.1,192.168.1.2,"192.168.1.3"
+test_connection,test_backend,"test_target"`
     
     // 创建超时控制器
     const controller = new AbortController()
     const timeoutId = setTimeout(() => {
+      console.log('连接测试超时，正在中止请求...')
       controller.abort()
     }, config.timeout)
     
     const response = await fetch(testUrl, {
       method: 'POST',
       headers: {
-        'Content-Type': 'application/json',
-        'Accept': 'application/json'
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Accept': 'text/plain'
       },
-      body: JSON.stringify(testData),
+      body: testCsvData,
       signal: controller.signal
     })
     
@@ -634,11 +636,11 @@ async function testConnection() {
   } catch (error) {
     console.error('连接测试失败:', error)
     if (error.name === 'AbortError') {
-      alert(`连接测试超时！\n请检查网络连接或服务器状态`)
+      alert(`连接测试超时！\n超时时间: ${config?.timeout || 10000}ms\n请检查:\n1. 服务器是否运行在 ${testUrl || '未知地址'}\n2. 网络连接是否正常\n3. 防火墙设置`)
     } else if (error.name === 'TypeError' && error.message.includes('fetch')) {
-      alert(`网络连接失败！\n可能是CORS问题或网络不通\n错误: ${error.message}`)
+      alert(`网络连接失败！\n服务器: ${testUrl || '未知地址'}\n可能原因:\n1. 服务器未启动\n2. 网络不通\n3. CORS问题\n错误: ${error.message}`)
     } else {
-      alert(`连接测试失败: ${error instanceof Error ? error.message : '未知错误'}`)
+      alert(`连接测试失败！\n服务器: ${testUrl || '未知地址'}\n错误: ${error instanceof Error ? error.message : '未知错误'}`)
     }
   }
 }

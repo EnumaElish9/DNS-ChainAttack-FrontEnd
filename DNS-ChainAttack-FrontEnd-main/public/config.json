@@ -1,7 +1,7 @@
 {
   "attackChain": {
     "targetPort": 3620,
-    "targetHost": "localhost",
+    "targetHost": "192.168.200.53",
     "protocol": "http",
     "endpoints": {
       "sendAttackData": "/api/attack/chain",
