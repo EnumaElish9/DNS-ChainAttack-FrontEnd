@@ -215,3 +215,5 @@ pip3 install -r requirements.txt --force-reinstall
 ```bash
 pkill -f "python3.*receiver_server.py"
 ```
+
+

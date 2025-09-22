@@ -91,17 +91,10 @@ class AttackDataService {
       const responseText = await response.text()
       console.log('攻击数据发送成功:', responseText)
 
-      // 成功发送后下载CSV文件进行验证
-      try {
-        attackChainService.downloadCsvFile(csvString, `sent_attack_chain_${csvData.attackId}.csv`)
-        console.log('验证CSV文件已下载')
-      } catch (downloadError) {
-        console.warn('下载验证CSV文件失败:', downloadError)
-      }
 
       return {
         success: true,
-        message: '攻击链数据发送成功，验证文件已下载',
+        message: '攻击链数据发送成功',
         attackId: csvData.attackId,
         data: { 
           response: responseText,
@@ -165,17 +158,10 @@ class AttackDataService {
       const responseText = await response.text()
       console.log('重试发送成功:', responseText)
 
-      // 成功发送后下载CSV文件进行验证
-      try {
-        attackChainService.downloadCsvFile(csvString, `sent_attack_chain_retry_${attempt}_${csvData.attackId}.csv`)
-        console.log(`重试第${attempt}次验证CSV文件已下载`)
-      } catch (downloadError) {
-        console.warn('下载验证CSV文件失败:', downloadError)
-      }
 
       return {
         success: true,
-        message: `攻击链数据发送成功（第 ${attempt} 次重试），验证文件已下载`,
+        message: `攻击链数据发送成功（第 ${attempt} 次重试）`,
         attackId: csvData.attackId,
         data: { 
           response: responseText,
