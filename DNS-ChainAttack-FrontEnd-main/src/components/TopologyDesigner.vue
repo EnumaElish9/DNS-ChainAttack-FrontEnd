@@ -51,20 +51,11 @@ const attackEffectData = ref({
     duration: '00:55:30',
     affectedNodes: 8
   },
-  sshLogs: [
-    '[2024-01-15 14:30:15] 攻击链节点1: DNS请求发送成功',
-    '[2024-01-15 14:30:16] 攻击链节点2: 接收到转发请求',
-    '[2024-01-15 14:30:17] 攻击链节点3: 开始处理DNS查询',
-    '[2024-01-15 14:30:18] 目标服务器: 检测到异常流量',
-    '[2024-01-15 14:30:19] 攻击链节点4: 请求转发完成',
-    '[2024-01-15 14:30:20] 目标服务器: DNS服务响应延迟',
-    '[2024-01-15 14:30:21] 攻击链节点5: 收到目标响应',
-    '[2024-01-15 14:30:22] 攻击链节点6: 开始第二轮攻击',
-    '[2024-01-15 14:30:23] 目标服务器: 系统负载过高',
-    '[2024-01-15 14:30:24] 攻击链节点7: 检测到目标异常',
-    '[2024-01-15 14:30:25] 攻击链节点8: 攻击效果评估完成'
-  ]
+  sshLogs: []
 })
+
+// SSH日志自动刷新相关
+const sshLogRefreshInterval = ref(null)
 
 // 弹出窗口状态
 const showModal = ref(false)
@@ -809,11 +800,17 @@ function showAttackEffect() {
     return
   }
   showAttackEffectWindow.value = true
+  
+  // 启动SSH日志自动刷新
+  startSSHLogAutoRefresh()
 }
 
 // 关闭攻击效果展示窗口
 function closeAttackEffectWindow() {
   showAttackEffectWindow.value = false
+  
+  // 停止SSH日志自动刷新
+  stopSSHLogAutoRefresh()
 }
 
 // 模拟从后端获取攻击效果数据
@@ -850,34 +847,97 @@ function getRateChartPath() {
 }
 
 // 刷新SSH日志
-function refreshSSHLogs() {
-  // 模拟添加新的日志条目
-  const newLogs = [
-    `[${new Date().toLocaleTimeString()}] 系统: 正在刷新日志数据...`,
-    `[${new Date().toLocaleTimeString()}] 攻击链节点1: 状态检查完成`,
-    `[${new Date().toLocaleTimeString()}] 攻击链节点2: 连接状态正常`,
-    `[${new Date().toLocaleTimeString()}] 目标服务器: 当前负载 ${Math.floor(Math.random() * 100)}%`
-  ]
-  
-  attackEffectData.value.sshLogs.push(...newLogs)
-  
-  // 限制日志条数，保持最新的50条
-  if (attackEffectData.value.sshLogs.length > 50) {
-    attackEffectData.value.sshLogs = attackEffectData.value.sshLogs.slice(-50)
-  }
-  
-  // 滚动到底部
-  setTimeout(() => {
-    const container = document.querySelector('.ssh-logs')
-    if (container) {
-      container.scrollTop = container.scrollHeight
+async function refreshSSHLogs() {
+  try {
+    // 先尝试localhost，如果失败再尝试IP地址
+    let response
+    try {
+      response = await fetch('http://localhost:2380/api/ssh-logs?limit=20', {
+        method: 'GET',
+        headers: {
+          'Accept': 'application/json'
+        }
+      })
+    } catch (localhostError) {
+      console.log('localhost连接失败，尝试IP地址:', localhostError.message)
+      response = await fetch('http://192.168.200.53:2380/api/ssh-logs?limit=20', {
+        method: 'GET',
+        headers: {
+          'Accept': 'application/json'
+        }
+      })
     }
-  }, 100)
+    
+    if (response.ok) {
+      const data = await response.json()
+      if (data.success && data.logs) {
+        // 更新SSH日志数据
+        attackEffectData.value.sshLogs = data.logs.map(log => 
+          `[${new Date(log.timestamp).toLocaleTimeString()}] ${log.source || 'system'}: ${log.message}`
+        )
+        
+        // 限制日志条数，保持最新的50条
+        if (attackEffectData.value.sshLogs.length > 50) {
+          attackEffectData.value.sshLogs = attackEffectData.value.sshLogs.slice(-50)
+        }
+        
+        // 滚动到底部
+        setTimeout(() => {
+          const container = document.querySelector('.ssh-logs')
+          if (container) {
+            container.scrollTop = container.scrollHeight
+          }
+        }, 100)
+      }
+    } else {
+      console.error('获取SSH日志失败:', response.status)
+      // 如果获取失败，添加一条错误日志
+      attackEffectData.value.sshLogs.push(`[${new Date().toLocaleTimeString()}] system: 无法连接到SSH日志服务器`)
+    }
+  } catch (error) {
+    console.error('刷新SSH日志时出错:', error)
+    console.error('错误类型:', error.name)
+    console.error('错误消息:', error.message)
+    
+    // 如果网络错误，添加一条错误日志
+    let errorMessage = '网络错误'
+    if (error.name === 'TypeError' && error.message.includes('Failed to fetch')) {
+      errorMessage = '无法连接到SSH日志服务器 (192.168.200.53:2380)'
+    } else {
+      errorMessage = `网络错误 - ${error.message}`
+    }
+    
+    attackEffectData.value.sshLogs.push(`[${new Date().toLocaleTimeString()}] system: ${errorMessage}`)
+  }
 }
 
 // 清空SSH日志
 function clearSSHLogs() {
   attackEffectData.value.sshLogs = []
+}
+
+// 启动SSH日志自动刷新
+function startSSHLogAutoRefresh() {
+  // 清除现有的定时器
+  if (sshLogRefreshInterval.value) {
+    clearInterval(sshLogRefreshInterval.value)
+  }
+  
+  // 立即刷新一次
+  refreshSSHLogs()
+  
+  // 每3秒自动刷新一次
+  sshLogRefreshInterval.value = setInterval(() => {
+    refreshSSHLogs()
+  }, 3000)
+}
+
+// 停止SSH日志自动刷新
+function stopSSHLogAutoRefresh() {
+  if (sshLogRefreshInterval.value) {
+    clearInterval(sshLogRefreshInterval.value)
+    sshLogRefreshInterval.value = null
+  }
 }
 
 // 生成攻击链
@@ -932,18 +992,75 @@ async function generateAttackChain() {
     
     if (result.success) {
       sendingStatus.value = 'success'
-      lastSendResult.value = `发送成功！攻击ID: ${result.attackId}`
-      alert(`攻击链数据已发送到服务器！\n攻击ID: ${result.attackId}`)
+      lastSendResult.value = `部署成功！攻击ID: ${result.attackId}`
+      alert(`攻击链已部署到服务器！\n攻击ID: ${result.attackId}`)
     } else {
       sendingStatus.value = 'error'
-      lastSendResult.value = `发送失败: ${result.message}`
-      alert(`发送攻击链数据失败: ${result.message}`)
+      lastSendResult.value = `部署失败: ${result.message}`
+      alert(`部署攻击链失败: ${result.message}`)
     }
   } catch (error) {
     console.error('生成攻击链时出错:', error)
-    sendingStatus.value = 'error'
-    lastSendResult.value = `发送出错: ${error instanceof Error ? error.message : '未知错误'}`
-    alert('发送攻击链数据时出错，请检查网络连接和服务器状态')
+    alert('生成攻击链时出错，请检查节点配置')
+  }
+}
+
+// 开始攻击
+async function startAttack() {
+  if (!configLoaded.value) {
+    alert('配置尚未加载完成')
+    return
+  }
+  
+  let config, baseUrl, startAttackUrl
+  
+  try {
+    config = await configService.getAttackChainConfig()
+    baseUrl = await configService.getTargetUrl()
+    // 使用开始攻击的专用路径
+    startAttackUrl = config.endpoints.startAttack
+    
+    console.log('开始攻击请求到:', startAttackUrl)
+    
+    // 发送开始攻击指令（使用CSV格式，与部署攻击链相同）
+    const startAttackData = `START_ATTACK_COMMAND
+timestamp,action,message
+${new Date().toISOString()},start_attack,开始执行攻击链攻击`
+    
+    // 创建超时控制器
+    const controller = new AbortController()
+    const timeoutId = setTimeout(() => {
+      console.log('开始攻击请求超时，正在中止请求...')
+      controller.abort()
+    }, config.timeout)
+    
+    const response = await fetch(startAttackUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Accept': 'text/plain'
+      },
+      body: startAttackData,
+      signal: controller.signal
+    })
+    
+    // 清除超时定时器
+    clearTimeout(timeoutId)
+    
+    if (response.ok) {
+      const responseText = await response.text()
+      alert(`攻击已开始！\n服务器: ${baseUrl}\n状态: ${response.status}\n响应: ${responseText}`)
+    } else {
+      const errorText = await response.text()
+      alert(`开始攻击失败！\n服务器: ${baseUrl}\n状态: ${response.status}\n错误: ${errorText}`)
+    }
+  } catch (error) {
+    console.error('开始攻击失败:', error)
+    if (error.name === 'AbortError') {
+      alert(`开始攻击超时！\n服务器: ${baseUrl}\n请检查网络连接和服务器状态`)
+    } else {
+      alert(`开始攻击时出错: ${error instanceof Error ? error.message : '未知错误'}\n服务器: ${baseUrl}`)
+    }
   }
 }
 
@@ -1111,7 +1228,13 @@ function generateAttackChainCSV(): string {
           @click="generateAttackChain"
           :disabled="sendingStatus === 'sending' || !configLoaded"
         >
-          {{ sendingStatus === 'sending' ? '发送中...' : '发送攻击链数据' }}
+          {{ sendingStatus === 'sending' ? '部署中...' : '部署攻击链' }}
+        </button>
+        <button 
+          class="start-attack-btn" 
+          @click="startAttack"
+        >
+          开始攻击
         </button>
         <button class="test-connection-btn" @click="testConnection" :disabled="!configLoaded">
           测试连接
@@ -1371,7 +1494,7 @@ input { border: 1px solid #d1d5db; border-radius: 6px; padding: 6px 8px; }
   padding: 12px 16px; 
   border-radius: 8px; 
   cursor: pointer; 
-  font-weight: 600; 
+  font-weight: 500; 
   font-size: 14px;
   transition: all 0.2s ease;
   box-shadow: 0 2px 4px rgba(220, 38, 38, 0.2);
@@ -1394,7 +1517,7 @@ input { border: 1px solid #d1d5db; border-radius: 6px; padding: 6px 8px; }
   border-radius: 6px; 
   cursor: pointer; 
   font-weight: 500; 
-  font-size: 12px;
+  font-size: 14px;
   margin-top: 8px;
   transition: all 0.2s ease;
 }
@@ -1549,6 +1672,24 @@ input { border: 1px solid #d1d5db; border-radius: 6px; padding: 6px 8px; }
   background: #9ca3af;
   transform: none;
   box-shadow: none;
+}
+
+.start-attack-btn {
+  width: 100%;
+  background: #dc2626;
+  color: white;
+  border: none;
+  padding: 8px 16px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-weight: 500;
+  font-size: 14px;
+  margin-top: 8px;
+  transition: background-color 0.2s;
+}
+
+.start-attack-btn:hover {
+  background: #b91c1c;
 }
 
 /* CSV管理按钮样式 */

@@ -5,7 +5,8 @@
     "protocol": "http",
     "endpoints": {
       "sendAttackData": "/api/attack/chain",
-      "getStatus": "/api/attack/status"
+      "getStatus": "/api/attack/status",
+      "startAttack": "/api/attack/start"
     },
     "timeout": 10000,
     "retryCount": 3
