@@ -34,3 +34,4 @@ python3 receiver_server.py
 echo "✅ 服务器已启动完成"
 
 
+

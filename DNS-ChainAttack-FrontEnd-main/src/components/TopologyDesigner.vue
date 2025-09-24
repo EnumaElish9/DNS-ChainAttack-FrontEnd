@@ -23,6 +23,49 @@ const csvImportStatus = ref<'idle' | 'importing' | 'success' | 'error'>('idle')
 const csvExportStatus = ref<'idle' | 'exporting' | 'success' | 'error'>('idle')
 const lastCsvMessage = ref('')
 
+// 攻击效果展示窗口状态
+const showAttackEffectWindow = ref(false)
+const attackEffectData = ref({
+  dnsRequestRate: {
+    data: [
+      { time: '00:00', rate: 0 },
+      { time: '00:05', rate: 120 },
+      { time: '00:10', rate: 350 },
+      { time: '00:15', rate: 680 },
+      { time: '00:20', rate: 920 },
+      { time: '00:25', rate: 1150 },
+      { time: '00:30', rate: 1300 },
+      { time: '00:35', rate: 1450 },
+      { time: '00:40', rate: 1600 },
+      { time: '00:45', rate: 1750 },
+      { time: '00:50', rate: 1900 },
+      { time: '00:55', rate: 2050 }
+    ],
+    maxRate: 2500
+  },
+  attackStats: {
+    totalRequests: 125000,
+    successRate: 98.5,
+    averageLatency: 45,
+    peakRate: 2050,
+    duration: '00:55:30',
+    affectedNodes: 8
+  },
+  sshLogs: [
+    '[2024-01-15 14:30:15] 攻击链节点1: DNS请求发送成功',
+    '[2024-01-15 14:30:16] 攻击链节点2: 接收到转发请求',
+    '[2024-01-15 14:30:17] 攻击链节点3: 开始处理DNS查询',
+    '[2024-01-15 14:30:18] 目标服务器: 检测到异常流量',
+    '[2024-01-15 14:30:19] 攻击链节点4: 请求转发完成',
+    '[2024-01-15 14:30:20] 目标服务器: DNS服务响应延迟',
+    '[2024-01-15 14:30:21] 攻击链节点5: 收到目标响应',
+    '[2024-01-15 14:30:22] 攻击链节点6: 开始第二轮攻击',
+    '[2024-01-15 14:30:23] 目标服务器: 系统负载过高',
+    '[2024-01-15 14:30:24] 攻击链节点7: 检测到目标异常',
+    '[2024-01-15 14:30:25] 攻击链节点8: 攻击效果评估完成'
+  ]
+})
+
 // 弹出窗口状态
 const showModal = ref(false)
 const modalNodeName = ref('')
@@ -759,6 +802,84 @@ function importChainStructure() {
   input.click()
 }
 
+// 显示攻击效果展示窗口
+function showAttackEffect() {
+  if (!attackTarget.ip.trim()) {
+    alert('请先设置攻击目标IP地址')
+    return
+  }
+  showAttackEffectWindow.value = true
+}
+
+// 关闭攻击效果展示窗口
+function closeAttackEffectWindow() {
+  showAttackEffectWindow.value = false
+}
+
+// 模拟从后端获取攻击效果数据
+async function fetchAttackEffectData() {
+  // 这里将来会替换为真实的API调用
+  console.log('正在获取攻击效果数据...')
+  // 模拟API延迟
+  await new Promise(resolve => setTimeout(resolve, 500))
+  return attackEffectData.value
+}
+
+// 生成DNS请求速率曲线图路径
+function getRateChartPath() {
+  const data = attackEffectData.value.dnsRequestRate.data
+  const maxRate = attackEffectData.value.dnsRequestRate.maxRate
+  const width = 300
+  const height = 150
+  const startX = 50
+  const startY = 170
+  
+  let path = ''
+  data.forEach((point, index) => {
+    const x = startX + (index * width / (data.length - 1))
+    const y = startY - (point.rate / maxRate * height)
+    
+    if (index === 0) {
+      path += `M ${x} ${y}`
+    } else {
+      path += ` L ${x} ${y}`
+    }
+  })
+  
+  return path
+}
+
+// 刷新SSH日志
+function refreshSSHLogs() {
+  // 模拟添加新的日志条目
+  const newLogs = [
+    `[${new Date().toLocaleTimeString()}] 系统: 正在刷新日志数据...`,
+    `[${new Date().toLocaleTimeString()}] 攻击链节点1: 状态检查完成`,
+    `[${new Date().toLocaleTimeString()}] 攻击链节点2: 连接状态正常`,
+    `[${new Date().toLocaleTimeString()}] 目标服务器: 当前负载 ${Math.floor(Math.random() * 100)}%`
+  ]
+  
+  attackEffectData.value.sshLogs.push(...newLogs)
+  
+  // 限制日志条数，保持最新的50条
+  if (attackEffectData.value.sshLogs.length > 50) {
+    attackEffectData.value.sshLogs = attackEffectData.value.sshLogs.slice(-50)
+  }
+  
+  // 滚动到底部
+  setTimeout(() => {
+    const container = document.querySelector('.ssh-logs')
+    if (container) {
+      container.scrollTop = container.scrollHeight
+    }
+  }, 100)
+}
+
+// 清空SSH日志
+function clearSSHLogs() {
+  attackEffectData.value.sshLogs = []
+}
+
 // 生成攻击链
 async function generateAttackChain() {
   // 检查是否有节点和连接
@@ -935,7 +1056,9 @@ function generateAttackChainCSV(): string {
 
       <!-- 攻击目标 -->
       <div class="attack-target" :style="{ left: attackTarget.x + 'px', top: attackTarget.y + 'px', width: TARGET_SIZE + 'px', height: TARGET_SIZE + 'px' }"
-           @mouseup.stop="finishLinkTo({ nodeId: 'target', kind: 'target' }, $event)" title="攻击目标">
+           @mouseup.stop="finishLinkTo({ nodeId: 'target', kind: 'target' }, $event)" 
+           @click.stop="showAttackEffect"
+           title="攻击目标 - 点击查看攻击效果">
         <!-- 标靶图样 -->
         <svg class="target-icon" :width="TARGET_SIZE" :height="TARGET_SIZE" viewBox="0 0 60 60">
           <circle cx="30" cy="30" r="28" fill="#dc2626" stroke="#991b1b" stroke-width="2"/>
@@ -1077,6 +1200,99 @@ function generateAttackChainCSV(): string {
         <div class="modal-footer">
           <button class="btn-cancel" @click="cancelAddNode">取消</button>
           <button class="btn-confirm" @click="confirmAddNode">{{ editingNodeId !== null ? '保存' : '确认' }}</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 攻击效果展示窗口 -->
+    <div v-if="showAttackEffectWindow" class="attack-effect-overlay" @click="closeAttackEffectWindow">
+      <div class="attack-effect-window" @click.stop>
+        <div class="attack-effect-header">
+          <h3>攻击效果展示</h3>
+          <button class="close-btn" @click="closeAttackEffectWindow">&times;</button>
+        </div>
+        
+        <div class="attack-effect-content">
+          <!-- 左上：DNS请求速率曲线图 -->
+          <div class="chart-panel">
+            <div class="panel-header">
+              <h4>受害者收到DNS请求速率</h4>
+            </div>
+            <div class="chart-container">
+              <svg class="rate-chart" viewBox="0 0 400 200">
+                <!-- 网格线 -->
+                <defs>
+                  <pattern id="grid" width="50" height="30" patternUnits="userSpaceOnUse">
+                    <path d="M 50 0 L 0 0 0 30" fill="none" stroke="#e5e7eb" stroke-width="0.5"/>
+                  </pattern>
+                </defs>
+                <rect width="100%" height="100%" fill="url(#grid)" />
+                
+                <!-- Y轴标签 -->
+                <text x="10" y="20" class="axis-label">2500</text>
+                <text x="10" y="50" class="axis-label">2000</text>
+                <text x="10" y="80" class="axis-label">1500</text>
+                <text x="10" y="110" class="axis-label">1000</text>
+                <text x="10" y="140" class="axis-label">500</text>
+                <text x="10" y="170" class="axis-label">0</text>
+                
+                <!-- X轴标签 -->
+                <text x="50" y="185" class="axis-label">00:00</text>
+                <text x="150" y="185" class="axis-label">00:20</text>
+                <text x="250" y="185" class="axis-label">00:40</text>
+                <text x="350" y="185" class="axis-label">01:00</text>
+                
+                <!-- 曲线路径 -->
+                <path :d="getRateChartPath()" fill="none" stroke="#dc2626" stroke-width="2" />
+                
+                <!-- 数据点 -->
+                <circle v-for="(point, index) in attackEffectData.dnsRequestRate.data" 
+                        :key="index"
+                        :cx="50 + (index * 300 / (attackEffectData.dnsRequestRate.data.length - 1))" 
+                        :cy="170 - (point.rate / attackEffectData.dnsRequestRate.maxRate * 150)"
+                        r="3" fill="#dc2626" />
+              </svg>
+            </div>
+          </div>
+          
+          <!-- 右上：攻击效果统计信息 -->
+          <div class="stats-panel">
+            <div class="panel-header">
+              <h4>攻击效果统计信息</h4>
+            </div>
+            <div class="stats-content">
+              <div class="stat-line">受害者收到的DNS请求数: 3484</div>
+              <div class="stat-line">攻击已持续：10.09秒</div>
+              <div class="stat-line">平均QPS：14.1</div>
+              <div class="stat-line">请求域名统计（前五）：</div>
+              <div class="stat-line">AAAA - aaaa.victim.nsdocker.48232025.xyz.: 1321次</div>
+              <div class="stat-line">AAAA - victim2.nsdocker.48232025.xyz.: 1136次</div>
+              <div class="stat-line">AAAA - drsl172l20l3l21l.nsdocker.48232025.xyz.: 1092次</div>
+              <div class="stat-line">AAAA - drsl172l20l3l8l.nsdocker.48232025.xyz.: 1018次</div>
+              <div class="stat-line">A - a.attacktest00005.nsdocker.48232025.xyz.: 973次</div>
+            </div>
+          </div>
+          
+          <!-- 下方：SSH日志窗口 -->
+          <div class="ssh-panel">
+            <div class="panel-header">
+              <h4>SSH实时日志</h4>
+              <div class="ssh-controls">
+                <button class="ssh-btn" @click="refreshSSHLogs">刷新</button>
+                <button class="ssh-btn" @click="clearSSHLogs">清空</button>
+              </div>
+            </div>
+            <div class="ssh-content">
+              <div class="ssh-logs" ref="sshLogsContainer">
+                <div v-for="(log, index) in attackEffectData.sshLogs" 
+                     :key="index" 
+                     class="ssh-log-line"
+                     :class="{ 'error': log.includes('错误'), 'warning': log.includes('警告'), 'success': log.includes('成功') }">
+                  {{ log }}
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -1405,6 +1621,259 @@ input { border: 1px solid #d1d5db; border-radius: 6px; padding: 6px 8px; }
   background: #dbeafe;
   color: #1e40af;
   border: 1px solid #93c5fd;
+}
+
+/* 攻击效果展示窗口样式 */
+.attack-effect-overlay {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background: rgba(0, 0, 0, 0.7);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 2000;
+}
+
+.attack-effect-window {
+  background: #fff;
+  border-radius: 12px;
+  box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.1), 0 10px 10px -5px rgba(0, 0, 0, 0.04);
+  width: 90%;
+  max-width: 1200px;
+  max-height: 90vh;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.attack-effect-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 12px 24px;
+  border-bottom: 1px solid #e5e7eb;
+  background: #f8fafc;
+}
+
+.attack-effect-header h3 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  color: #1f2937;
+}
+
+.attack-effect-content {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  grid-template-rows: 360px 200px;
+  gap: 16px;
+  padding: 20px;
+  flex: 1;
+  overflow: hidden;
+}
+
+/* 图表面板 */
+.chart-panel {
+  background: #fff;
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.panel-header {
+  padding: 12px 16px;
+  background: #f8fafc;
+  border-bottom: 1px solid #e5e7eb;
+}
+
+.panel-header h4 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: #374151;
+}
+
+.chart-container {
+  flex: 1;
+  padding: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.rate-chart {
+  width: 100%;
+  height: 100%;
+}
+
+.axis-label {
+  font-size: 10px;
+  fill: #6b7280;
+  font-family: monospace;
+}
+
+/* 统计面板 */
+.stats-panel {
+  background: #fff;
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.stats-content {
+  flex: 1;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.stat-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.stat-label {
+  font-size: 12px;
+  color: #6b7280;
+  font-weight: 500;
+}
+
+.stat-value {
+  font-size: 16px;
+  font-weight: 600;
+  color: #1f2937;
+  font-family: monospace;
+}
+
+.stat-value.success {
+  color: #059669;
+}
+
+.stat-value.warning {
+  color: #d97706;
+}
+
+.stat-line {
+  font-size: 14px;
+  color: #000000;
+  margin-bottom: 8px;
+  line-height: 1.5;
+  word-break: break-all;
+  font-family: 'Courier New', monospace;
+  display: block;
+  width: 100%;
+}
+
+/* SSH面板 */
+.ssh-panel {
+  grid-column: 1 / -1;
+  background: #1f2937;
+  border: 1px solid #374151;
+  border-radius: 8px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.ssh-panel .panel-header {
+  background: #374151;
+  border-bottom: 1px solid #4b5563;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.ssh-panel .panel-header h4 {
+  color: #f9fafb;
+}
+
+.ssh-controls {
+  display: flex;
+  gap: 8px;
+}
+
+.ssh-btn {
+  padding: 4px 8px;
+  background: #4b5563;
+  color: #f9fafb;
+  border: none;
+  border-radius: 4px;
+  font-size: 11px;
+  cursor: pointer;
+  transition: background-color 0.2s;
+}
+
+.ssh-btn:hover {
+  background: #6b7280;
+}
+
+.ssh-content {
+  flex: 1;
+  overflow: hidden;
+}
+
+.ssh-logs {
+  height: 100%;
+  overflow-y: auto;
+  padding: 8px;
+  font-family: 'Courier New', monospace;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.ssh-log-line {
+  color: #d1d5db;
+  margin-bottom: 2px;
+  word-wrap: break-word;
+}
+
+.ssh-log-line.success {
+  color: #10b981;
+}
+
+.ssh-log-line.warning {
+  color: #f59e0b;
+}
+
+.ssh-log-line.error {
+  color: #ef4444;
+}
+
+/* 响应式设计 */
+@media (max-width: 1024px) {
+  .attack-effect-content {
+    grid-template-columns: 1fr;
+    grid-template-rows: 320px 200px 200px;
+  }
+  
+  .ssh-panel {
+    grid-column: 1;
+  }
+}
+
+@media (max-width: 768px) {
+  .attack-effect-window {
+    width: 95%;
+    max-height: 95vh;
+  }
+  
+  .attack-effect-content {
+    padding: 12px;
+    gap: 12px;
+  }
+  
+  .stats-content {
+    gap: 6px;
+  }
 }
 </style>
 
