@@ -6,6 +6,7 @@ export interface AttackChainConfig {
   endpoints: {
     sendAttackData: string
     getStatus: string
+    startAttack: string
   }
   timeout: number
   retryCount: number
@@ -71,7 +72,8 @@ class ConfigService {
         protocol: 'http',
         endpoints: {
           sendAttackData: '/api/attack/chain',
-          getStatus: '/api/attack/status'
+          getStatus: '/api/attack/status',
+          startAttack: '/api/attack/start'
         },
         timeout: 5000,
         retryCount: 3

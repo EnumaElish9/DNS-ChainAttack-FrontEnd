@@ -5,7 +5,7 @@ import { attackDataService, type AttackChainData } from '../services/attackDataS
 import { csvService, type ChainStructure } from '../services/csvService'
 
 type AvailableNode = { id: number; name: string; backends: number; frontendIp?: string; backendIps?: string[]; level?: number }
-type CanvasNode = { id: number; name: string; backends: number; x: number; y: number; frontendIp?: string; backendIps?: string[]; sourceAvailableNodeId?: number }
+type CanvasNode = { id: number; name: string; backends: number; x: number; y: number; frontendIp?: string; backendIps?: string[]; sourceAvailableNodeId?: number; level?: number }
 type Port = { nodeId: number | 'target'; kind: 'frontend' | 'backend' | 'target'; backendIndex?: number }
 type Connection = { from: Port; to: Port }
 
@@ -51,11 +51,15 @@ const attackEffectData = ref({
     duration: '00:55:30',
     affectedNodes: 8
   },
-  sshLogs: []
+  sshLogs: [] as string[]
 })
 
-// SSH日志自动刷新相关
-const sshLogRefreshInterval = ref(null)
+// SSH日志SSE连接相关
+const sshEventSource = ref<EventSource | null>(null)
+const sshConnectionStatus = ref<'disconnected' | 'connecting' | 'connected' | 'error'>('disconnected')
+const sshReconnectAttempts = ref(0)
+const maxReconnectAttempts = 5
+const reconnectDelay = 3000 // 3秒
 
 // 弹出窗口状态
 const showModal = ref(false)
@@ -311,6 +315,7 @@ const canvasHeight = ref(520)
 // 攻击目标
 const attackTarget = reactive({
   ip: '',
+  port: 80,
   x: 0,
   y: 0
 })
@@ -597,12 +602,15 @@ onMounted(async () => {
   await loadConfiguration()
 })
 
-// 组件卸载时清理定时器
+// 组件卸载时清理定时器和SSE连接
 onUnmounted(() => {
   if (saveTimer) {
     clearTimeout(saveTimer)
     saveTimer = null
   }
+  
+  // 断开SSE连接
+  disconnectSSE()
 })
 
 // 加载配置文件
@@ -669,9 +677,9 @@ test_connection,test_backend,"test_target"`
     }
   } catch (error) {
     console.error('连接测试失败:', error)
-    if (error.name === 'AbortError') {
+    if (error instanceof Error && error.name === 'AbortError') {
       alert(`连接测试超时！\n超时时间: ${config?.timeout || 10000}ms\n请检查:\n1. 服务器是否运行在 ${testUrl || '未知地址'}\n2. 网络连接是否正常\n3. 防火墙设置`)
-    } else if (error.name === 'TypeError' && error.message.includes('fetch')) {
+    } else if (error instanceof Error && error.name === 'TypeError' && error.message.includes('fetch')) {
       alert(`网络连接失败！\n服务器: ${testUrl || '未知地址'}\n可能原因:\n1. 服务器未启动\n2. 网络不通\n3. CORS问题\n错误: ${error.message}`)
     } else {
       alert(`连接测试失败！\n服务器: ${testUrl || '未知地址'}\n错误: ${error instanceof Error ? error.message : '未知错误'}`)
@@ -813,14 +821,6 @@ function closeAttackEffectWindow() {
   stopSSHLogAutoRefresh()
 }
 
-// 模拟从后端获取攻击效果数据
-async function fetchAttackEffectData() {
-  // 这里将来会替换为真实的API调用
-  console.log('正在获取攻击效果数据...')
-  // 模拟API延迟
-  await new Promise(resolve => setTimeout(resolve, 500))
-  return attackEffectData.value
-}
 
 // 生成DNS请求速率曲线图路径
 function getRateChartPath() {
@@ -846,35 +846,104 @@ function getRateChartPath() {
   return path
 }
 
-// 刷新SSH日志
-async function refreshSSHLogs() {
+
+// 建立SSE连接
+async function connectSSE() {
+  if (sshEventSource.value) {
+    console.log('SSE连接已存在，先关闭现有连接')
+    disconnectSSE()
+  }
+  
+  sshConnectionStatus.value = 'connecting'
+  console.log('正在建立SSE连接...')
+  attackEffectData.value.sshLogs.push(`[${new Date().toLocaleTimeString()}] system: 正在建立SSE连接...`)
+  
   try {
-    // 先尝试localhost，如果失败再尝试IP地址
-    let response
+    // 建立SSE连接到代理路径（通过Vite代理避免CORS问题）
+    const sseUrl = '/api/victim-logs'
+    console.log('正在连接到SSE服务器:', sseUrl)
+    attackEffectData.value.sshLogs.push(`[${new Date().toLocaleTimeString()}] system: 正在连接到 ${sseUrl}`)
+    
+    // 先测试代理连接
     try {
-      response = await fetch('http://localhost:2380/api/ssh-logs?limit=20', {
+      console.log('测试代理连接...')
+      attackEffectData.value.sshLogs.push(`[${new Date().toLocaleTimeString()}] system: 测试代理连接...`)
+      
+      const testResponse = await fetch(sseUrl, { 
         method: 'GET',
         headers: {
-          'Accept': 'application/json'
+          'Accept': 'text/event-stream'
         }
       })
-    } catch (localhostError) {
-      console.log('localhost连接失败，尝试IP地址:', localhostError.message)
-      response = await fetch('http://192.168.200.53:2380/api/ssh-logs?limit=20', {
-        method: 'GET',
-        headers: {
-          'Accept': 'application/json'
-        }
-      })
+      console.log('代理测试响应:', testResponse)
+      attackEffectData.value.sshLogs.push(`[${new Date().toLocaleTimeString()}] system: 代理测试成功，状态: ${testResponse.status}`)
+    } catch (testError) {
+      console.error('代理测试失败:', testError)
+      const errorMessage = testError instanceof Error ? testError.message : '未知错误'
+      attackEffectData.value.sshLogs.push(`[${new Date().toLocaleTimeString()}] system: 代理测试失败: ${errorMessage}`)
+      attackEffectData.value.sshLogs.push(`[${new Date().toLocaleTimeString()}] system: 继续尝试SSE连接`)
     }
     
-    if (response.ok) {
-      const data = await response.json()
-      if (data.success && data.logs) {
-        // 更新SSH日志数据
-        attackEffectData.value.sshLogs = data.logs.map(log => 
-          `[${new Date(log.timestamp).toLocaleTimeString()}] ${log.source || 'system'}: ${log.message}`
-        )
+    sshEventSource.value = new EventSource(sseUrl)
+    
+    // 设置连接超时
+    const connectionTimeout = setTimeout(() => {
+      if (sshConnectionStatus.value === 'connecting') {
+        console.error('SSE连接超时')
+        attackEffectData.value.sshLogs.push(`[${new Date().toLocaleTimeString()}] system: SSE连接超时`)
+        disconnectSSE()
+        sshConnectionStatus.value = 'error'
+        
+        // 触发重连
+        if (sshReconnectAttempts.value < maxReconnectAttempts) {
+          sshReconnectAttempts.value++
+          setTimeout(() => {
+            connectSSE()
+          }, reconnectDelay)
+        }
+      }
+    }, 10000) // 10秒超时
+    
+    // 连接成功
+    sshEventSource.value.onopen = () => {
+      clearTimeout(connectionTimeout)
+      console.log('SSE连接已建立')
+      console.log('EventSource状态:', {
+        readyState: sshEventSource.value?.readyState,
+        url: sshEventSource.value?.url
+      })
+      sshConnectionStatus.value = 'connected'
+      sshReconnectAttempts.value = 0
+      attackEffectData.value.sshLogs.push(`[${new Date().toLocaleTimeString()}] system: SSE连接已建立`)
+    }
+    
+    // 接收消息
+    sshEventSource.value.onmessage = (event) => {
+      try {
+        const logData = JSON.parse(event.data)
+        
+        // 根据消息类型处理不同的日志
+        let logMessage = ''
+        
+        if (logData.type === 'connected') {
+          // 连接确认消息
+          logMessage = `[${new Date().toLocaleTimeString()}] system: ${logData.message}`
+        } else if (logData.type === 'victim_log') {
+          // DNS查询日志消息
+          const time = logData.timestamp !== 'N/A' ? 
+            new Date(logData.timestamp).toLocaleTimeString() : 
+            'N/A'
+          logMessage = `[${time}] ${logData.source}: ${logData.message}`
+        } else {
+          // 其他类型的消息
+          const time = logData.timestamp ? 
+            new Date(logData.timestamp).toLocaleTimeString() : 
+            new Date().toLocaleTimeString()
+          logMessage = `[${time}] ${logData.source || 'system'}: ${logData.message}`
+        }
+        
+        // 添加新日志
+        attackEffectData.value.sshLogs.push(logMessage)
         
         // 限制日志条数，保持最新的50条
         if (attackEffectData.value.sshLogs.length > 50) {
@@ -888,27 +957,79 @@ async function refreshSSHLogs() {
             container.scrollTop = container.scrollHeight
           }
         }, 100)
+      } catch (parseError) {
+        console.error('解析SSE消息失败:', parseError)
+        attackEffectData.value.sshLogs.push(`[${new Date().toLocaleTimeString()}] system: 解析日志消息失败`)
       }
-    } else {
-      console.error('获取SSH日志失败:', response.status)
-      // 如果获取失败，添加一条错误日志
-      attackEffectData.value.sshLogs.push(`[${new Date().toLocaleTimeString()}] system: 无法连接到SSH日志服务器`)
     }
+    
+    // 连接错误
+    sshEventSource.value.onerror = (error: Event) => {
+      clearTimeout(connectionTimeout)
+      console.error('SSE连接错误:', error)
+      console.error('EventSource状态:', {
+        readyState: sshEventSource.value?.readyState,
+        url: sshEventSource.value?.url,
+        withCredentials: sshEventSource.value?.withCredentials
+      })
+      
+      // 根据readyState判断错误类型
+      let errorMessage = 'SSE连接错误'
+      if (sshEventSource.value?.readyState === 2) {
+        errorMessage = 'SSE连接已关闭 - 可能是CORS问题或网络错误'
+      } else if (sshEventSource.value?.readyState === 0) {
+        errorMessage = 'SSE连接正在建立 - 连接被阻止'
+      } else if (sshEventSource.value?.readyState === 1) {
+        errorMessage = 'SSE连接已建立但出现错误'
+      }
+      
+      sshConnectionStatus.value = 'error'
+      attackEffectData.value.sshLogs.push(`[${new Date().toLocaleTimeString()}] system: ${errorMessage}`)
+      attackEffectData.value.sshLogs.push(`[${new Date().toLocaleTimeString()}] system: 请检查浏览器控制台的CORS错误信息`)
+      
+      // 自动重连
+      if (sshReconnectAttempts.value < maxReconnectAttempts) {
+        sshReconnectAttempts.value++
+        console.log(`SSE连接失败，${reconnectDelay/1000}秒后进行第${sshReconnectAttempts.value}次重连...`)
+        attackEffectData.value.sshLogs.push(`[${new Date().toLocaleTimeString()}] system: 正在尝试第${sshReconnectAttempts.value}次重连...`)
+        
+        setTimeout(() => {
+          connectSSE()
+        }, reconnectDelay)
+      } else {
+        console.error('SSE重连次数已达上限，停止重连')
+        attackEffectData.value.sshLogs.push(`[${new Date().toLocaleTimeString()}] system: SSE重连次数已达上限，停止重连`)
+        attackEffectData.value.sshLogs.push(`[${new Date().toLocaleTimeString()}] system: 建议检查CORS设置或使用代理服务器`)
+      }
+    }
+    
   } catch (error) {
-    console.error('刷新SSH日志时出错:', error)
-    console.error('错误类型:', error.name)
-    console.error('错误消息:', error.message)
-    
-    // 如果网络错误，添加一条错误日志
-    let errorMessage = '网络错误'
-    if (error.name === 'TypeError' && error.message.includes('Failed to fetch')) {
-      errorMessage = '无法连接到SSH日志服务器 (192.168.200.53:2380)'
-    } else {
-      errorMessage = `网络错误 - ${error.message}`
-    }
-    
-    attackEffectData.value.sshLogs.push(`[${new Date().toLocaleTimeString()}] system: ${errorMessage}`)
+    console.error('建立SSE连接失败:', error)
+    sshConnectionStatus.value = 'error'
+    const errorMessage = error instanceof Error ? error.message : '未知错误'
+    attackEffectData.value.sshLogs.push(`[${new Date().toLocaleTimeString()}] system: 建立SSE连接失败 - ${errorMessage}`)
   }
+}
+
+// 断开SSE连接
+function disconnectSSE() {
+  if (sshEventSource.value) {
+    console.log('正在断开SSE连接...')
+    sshEventSource.value.close()
+    sshEventSource.value = null
+    sshConnectionStatus.value = 'disconnected'
+  }
+}
+
+// 刷新SSH日志（现在通过SSE自动接收，此函数主要用于手动刷新连接）
+async function refreshSSHLogs() {
+  if (sshConnectionStatus.value === 'connected') {
+    console.log('SSE连接正常，无需手动刷新')
+    return
+  }
+  
+  console.log('手动刷新SSH日志连接...')
+  await connectSSE()
 }
 
 // 清空SSH日志
@@ -916,28 +1037,16 @@ function clearSSHLogs() {
   attackEffectData.value.sshLogs = []
 }
 
-// 启动SSH日志自动刷新
-function startSSHLogAutoRefresh() {
-  // 清除现有的定时器
-  if (sshLogRefreshInterval.value) {
-    clearInterval(sshLogRefreshInterval.value)
-  }
-  
-  // 立即刷新一次
-  refreshSSHLogs()
-  
-  // 每3秒自动刷新一次
-  sshLogRefreshInterval.value = setInterval(() => {
-    refreshSSHLogs()
-  }, 3000)
+// 启动SSH日志SSE连接
+async function startSSHLogAutoRefresh() {
+  console.log('启动SSH日志SSE连接...')
+  await connectSSE()
 }
 
-// 停止SSH日志自动刷新
+// 停止SSH日志SSE连接
 function stopSSHLogAutoRefresh() {
-  if (sshLogRefreshInterval.value) {
-    clearInterval(sshLogRefreshInterval.value)
-    sshLogRefreshInterval.value = null
-  }
+  console.log('停止SSH日志SSE连接...')
+  disconnectSSE()
 }
 
 // 生成攻击链
@@ -1056,7 +1165,7 @@ ${new Date().toISOString()},start_attack,开始执行攻击链攻击`
     }
   } catch (error) {
     console.error('开始攻击失败:', error)
-    if (error.name === 'AbortError') {
+    if (error instanceof Error && error.name === 'AbortError') {
       alert(`开始攻击超时！\n服务器: ${baseUrl}\n请检查网络连接和服务器状态`)
     } else {
       alert(`开始攻击时出错: ${error instanceof Error ? error.message : '未知错误'}\n服务器: ${baseUrl}`)
@@ -1064,70 +1173,6 @@ ${new Date().toISOString()},start_attack,开始执行攻击链攻击`
   }
 }
 
-// 生成攻击链CSV数据
-function generateAttackChainCSV(): string {
-  const csvRows: string[] = []
-  
-  // CSV头部
-  csvRows.push('parent_drs_in_ip,parent_drs_backend_ip,child_drs_in_ips')
-  
-  // 用于跟踪已处理的parent+backend组合
-  const processedCombinations = new Set<string>()
-  
-  // 分析每个连接
-  for (const connection of connections.value) {
-    // 获取源节点（parent）
-    const parentNode = canvasNodes.value.find(n => n.id === connection.from.nodeId)
-    if (!parentNode || !parentNode.frontendIp || !parentNode.backendIps) continue
-    
-    // 获取后端IP（根据连接的后端索引）
-    const backendIndex = connection.from.backendIndex ?? 0
-    const parentBackendIp = parentNode.backendIps[backendIndex]
-    if (!parentBackendIp) continue
-    
-    // 创建parent+backend组合的唯一标识
-    const combinationKey = `${parentNode.frontendIp},${parentBackendIp}`
-    
-    // 如果已经处理过这个parent+backend组合，跳过
-    if (processedCombinations.has(combinationKey)) continue
-    
-    // 查找从同一个后端IP连接出去的所有目标
-    const connectionsFromSameBackend = connections.value.filter(conn => 
-      conn.from.nodeId === parentNode.id && 
-      conn.from.backendIndex === backendIndex
-    )
-    
-    const childIps: string[] = []
-    
-    // 处理连接到其他节点的情况
-    const nodeConnections = connectionsFromSameBackend.filter(conn => conn.to.kind !== 'target')
-    for (const conn of nodeConnections) {
-      const child = canvasNodes.value.find(n => n.id === conn.to.nodeId)
-      if (child?.frontendIp) {
-        childIps.push(child.frontendIp)
-      }
-    }
-    
-    // 处理连接到攻击目标的情况
-    const targetConnections = connectionsFromSameBackend.filter(conn => conn.to.kind === 'target')
-    if (targetConnections.length > 0 && attackTarget.ip.trim()) {
-      childIps.push(attackTarget.ip.trim())
-    }
-    
-    // 生成CSV行
-    if (childIps.length > 0) {
-      // 去重并排序
-      const uniqueChildIps = [...new Set(childIps)].sort()
-      const childIpsString = `"${uniqueChildIps.join(',')}"`
-      csvRows.push(`${parentNode.frontendIp},${parentBackendIp},${childIpsString}`)
-      
-      // 标记为已处理
-      processedCombinations.add(combinationKey)
-    }
-  }
-  
-  return csvRows.join('\n')
-}
 
 
 </script>
@@ -1401,7 +1446,17 @@ function generateAttackChainCSV(): string {
             <div class="panel-header">
               <h4>SSH实时日志</h4>
               <div class="ssh-controls">
-                <button class="ssh-btn" @click="refreshSSHLogs">刷新</button>
+                <div class="connection-status" :class="sshConnectionStatus">
+                  <span class="status-indicator"></span>
+                  <span class="status-text">
+                    {{ sshConnectionStatus === 'connected' ? '已连接' : 
+                       sshConnectionStatus === 'connecting' ? '连接中...' : 
+                       sshConnectionStatus === 'error' ? '连接错误' : '未连接' }}
+                  </span>
+                </div>
+                <button class="ssh-btn" @click="refreshSSHLogs" :disabled="sshConnectionStatus === 'connecting'">
+                  {{ sshConnectionStatus === 'connected' ? '重连' : '连接' }}
+                </button>
                 <button class="ssh-btn" @click="clearSSHLogs">清空</button>
               </div>
             </div>
@@ -1940,6 +1995,70 @@ input { border: 1px solid #d1d5db; border-radius: 6px; padding: 6px 8px; }
 .ssh-controls {
   display: flex;
   gap: 8px;
+  align-items: center;
+}
+
+.connection-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.connection-status.connected {
+  background: #10b981;
+  color: #f9fafb;
+}
+
+.connection-status.connecting {
+  background: #f59e0b;
+  color: #f9fafb;
+}
+
+.connection-status.error {
+  background: #ef4444;
+  color: #f9fafb;
+}
+
+.connection-status.disconnected {
+  background: #6b7280;
+  color: #f9fafb;
+}
+
+.status-indicator {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: pulse 2s infinite;
+}
+
+.connection-status.connected .status-indicator {
+  animation: none;
+}
+
+.connection-status.connecting .status-indicator {
+  animation: pulse 1s infinite;
+}
+
+.connection-status.error .status-indicator {
+  animation: none;
+}
+
+.connection-status.disconnected .status-indicator {
+  animation: none;
+}
+
+@keyframes pulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.5;
+  }
 }
 
 .ssh-btn {
@@ -1953,8 +2072,14 @@ input { border: 1px solid #d1d5db; border-radius: 6px; padding: 6px 8px; }
   transition: background-color 0.2s;
 }
 
-.ssh-btn:hover {
+.ssh-btn:hover:not(:disabled) {
   background: #6b7280;
+}
+
+.ssh-btn:disabled {
+  background: #374151;
+  color: #9ca3af;
+  cursor: not-allowed;
 }
 
 .ssh-content {
